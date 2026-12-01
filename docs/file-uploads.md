@@ -98,6 +98,15 @@ carrying the same message `@nestjs/platform-express` produces:
 - **`BadRequestException`** (HTTP 400) — `Unexpected field - <field>`: a file
   under a field the interceptor doesn't accept, or more files in one field than
   it accepts (`maxCount`, or one for `BunFileInterceptor`).
+- **`BadRequestException`** (HTTP 400) — `Multipart: Unexpected end of form`,
+  `Multipart: Boundary not found` or `Multipart: Malformed part header`: a body
+  that does not parse — truncated, empty, or with a broken part header.
+- **`UnsupportedMediaTypeException`** (HTTP 415) — `Unsupported content type`:
+  a `multipart/*` type other than `multipart/form-data`.
+
+A request that is not multipart at all (JSON, urlencoded, no body) is passed
+through untouched: the handler runs with `req.file` / `req.files` unset, as it
+does under Multer.
 
 Several interceptors can share one route — the parsed form is memoised on the
 request, so the second one does not hit `Body already used`. They do have to
@@ -120,5 +129,28 @@ uploadAny(@UploadedFiles() files: BunUploadedFile[]) { /* … */ }
 Non-file form fields are parsed too and remain available on the request body
 map. Internally the interceptors read `req.bunRequest.formData()`, so the global
 body parser intentionally leaves `multipart/*` requests untouched.
+
+## Using Multer instead
+
+`FileInterceptor` and friends from `@nestjs/platform-express` work on this
+adapter too: the request exposes the `IncomingMessage` stream methods Multer
+calls (`pipe`, `unpipe`, `resume`, `pause`), backed by the Web request body. Use
+them when you want what `formData()` cannot give — `fileSize` enforced while the
+file streams, or a disk/S3 storage engine. They need `@nestjs/platform-express`
+(and with it Express and Multer) installed; the adapter itself does not depend
+on them.
+
+```ts
+import { FileInterceptor } from '@nestjs/platform-express';
+
+@Post()
+@UseInterceptors(FileInterceptor('avatar', { limits: { fileSize: 1_000_000 } }))
+upload(@UploadedFile() file: Express.Multer.File) { /* … */ }
+```
+
+No custom Multer `streamHandler` is needed. If you do write one that reads
+`req.bunRequest.body` itself, forward that stream's errors to busboy
+(`body.on('error', (err) => busboy.destroy(err))`): `pipe()` does not, and an
+unheard stream error ends the process when a client drops mid-upload.
 
 Next: [WebSockets →](./websockets.md)

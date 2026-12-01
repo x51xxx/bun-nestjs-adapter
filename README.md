@@ -79,7 +79,7 @@ await app.listen(3000);
 
 ### File uploads (with Safety Limits)
 
-Upload interceptors mirror the behavior of `@nestjs/platform-express` but read multipart bodies asynchronously via Bun's native `Request.formData()` without importing Multer.
+Upload interceptors mirror the behavior of `@nestjs/platform-express` but read multipart bodies asynchronously via Bun's native `Request.formData()` without importing Multer. `FileInterceptor` from `@nestjs/platform-express` (Multer) also works, if you need limits enforced while the file streams or a disk storage engine — see [File uploads](./docs/file-uploads.md#using-multer-instead).
 
 You can configure limits (`fileSize` in bytes, `files` count) to prevent out-of-memory errors from oversized uploads:
 
