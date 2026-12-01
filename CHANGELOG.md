@@ -1,5 +1,26 @@
 # @trishchuk/bun-nestjs-adapter
 
+## 0.4.1
+
+### Patch Changes
+
+- **Multer:** `FileInterceptor` from `@nestjs/platform-express` works on the
+  adapter. The request now has the `IncomingMessage` stream methods Multer calls
+  (`pipe`, `unpipe`, `resume`, `pause`), backed by the Web request body. The
+  stock interceptor used to be a 500, because `req.pipe` was missing. One given
+  a custom Multer `streamHandler` was worse: Multer calls `req.unpipe()` and
+  `req.resume()` when it finishes every request, so even a good upload threw
+  inside a stream event and never got a response, and `app.close()` hung
+  behind it. A client that drops mid-upload is reported to Multer as a request
+  error and no longer reaches the process.
+- **Upload interceptors answer bad bodies as Multer does:** `BunFileInterceptor`,
+  `BunFilesInterceptor` and `BunAnyFilesInterceptor` pass a JSON, urlencoded
+  or bodyless request through to the handler with no file, instead of failing
+  with a 500 inside `formData()`. A body that does not parse (truncated, empty,
+  missing boundary, broken part header) returns `400 Multipart: …` with
+  busboy's wording, and a `multipart/*` type other than `form-data` returns
+  `415 Unsupported content type`.
+
 ## 0.4.0
 
 ### Minor Changes
@@ -60,22 +81,6 @@
   - **Undecodable params:** a route or `forRoutes()` middleware whose captured
     param doesn't percent-decode (`/files/%ff`) now answers 400, as express does,
     instead of passing the raw text on. A literal `%` in a route path is not one.
-  - **Multer:** `FileInterceptor` from `@nestjs/platform-express` works on the
-    adapter. The request now has the `IncomingMessage` stream methods Multer calls
-    (`pipe`, `unpipe`, `resume`, `pause`), backed by the Web request body. The
-    stock interceptor used to be a 500, because `req.pipe` was missing. One given
-    a custom Multer `streamHandler` was worse: Multer calls `req.unpipe()` and
-    `req.resume()` when it finishes every request, so even a good upload threw
-    inside a stream event and never got a response, and `app.close()` hung
-    behind it. A client that drops mid-upload is reported to Multer as a request
-    error and no longer reaches the process.
-  - **Upload interceptors answer bad bodies as Multer does:** `BunFileInterceptor`,
-    `BunFilesInterceptor` and `BunAnyFilesInterceptor` pass a JSON, urlencoded
-    or bodyless request through to the handler with no file, instead of failing
-    with a 500 inside `formData()`. A body that does not parse (truncated, empty,
-    missing boundary, broken part header) returns `400 Multipart: …` with
-    busboy's wording, and a `multipart/*` type other than `form-data` returns
-    `415 Unsupported content type`.
   - **Also fixed:** an `async` CORS delegate that rejects, and CORS options that
     throw when applied (`optionsSuccessStatus: 1000`), reach the error handler
     instead of leaving the request pending; `origin: true` varies by Origin even
