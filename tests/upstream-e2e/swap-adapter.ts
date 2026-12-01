@@ -19,9 +19,17 @@ mock.module('@nestjs/platform-fastify', () => ({ FastifyAdapter }));
 
 // Known divergences are filtered out by the `-t` pattern in the
 // `test:upstream-e2e` script (Bun binds `it` per file, so it can't be wrapped
-// here). Currently one:
+// here). Currently two:
 //
 //   "should fail loudly when reading signed cookies" — the request shim always
 //   carries `req.signedCookies`, i.e. it behaves like express *with*
 //   cookie-parser installed, where Nest reads that object instead of
 //   throwing. Dropping it would break code that reads `req.signedCookies.x`.
+//
+//   "(Fastify) … does not exclude the parent route through a trailing slash"
+//   (Nest ≥ 12.5) — asserts find-my-way's strict routing: Fastify doesn't
+//   serve `/api/hooks/github/` at all, so it expects 404. The Bun adapter
+//   routes like express (an optional trailing slash, reported through
+//   `getRouteMatchingOptions()`), serves it with the `hooks/github` route and
+//   answers 403 — exactly the Express variant's expectation, which runs.
+//   Both outcomes keep the request out of the CSRF exclusion.
