@@ -6,6 +6,7 @@ import {
   NestInterceptor,
   PayloadTooLargeException,
   Type,
+  UnsupportedMediaTypeException,
   mixin,
 } from '@nestjs/common';
 import { Observable, from, switchMap } from 'rxjs';
@@ -168,6 +169,67 @@ function assertWithinTotalSize(source: Request, limit: number): void {
   }
 }
 
+/**
+ * Multer's gate (`type-is`'s `is(req, ['multipart'])`): a `multipart/*` type on
+ * a request that carries a body — a `Transfer-Encoding`, or a numeric
+ * `Content-Length`, `0` included. Anything else is passed through untouched,
+ * so a JSON or empty POST reaches the handler with `req.file` unset instead of
+ * failing inside `formData()`.
+ */
+function isMultipart(source: Request): boolean {
+  const headers = source.headers;
+  const hasBody =
+    headers.get('transfer-encoding') !== null ||
+    !Number.isNaN(Number(headers.get('content-length') ?? Number.NaN));
+  return hasBody && mimeTypeOf(source).startsWith('multipart/');
+}
+
+function mimeTypeOf(source: Request): string {
+  const type = source.headers.get('content-type') ?? '';
+  const semi = type.indexOf(';');
+  return (semi === -1 ? type : type.slice(0, semi)).trim().toLowerCase();
+}
+
+/**
+ * Bun reports an unparseable body two ways: a `TypeError` coded
+ * `ERR_FORMDATA_PARSE_ERROR` from a `Request` built in JS, and a bare `Error`
+ * whose message starts `FormData …` from a request `Bun.serve` received — the
+ * case that matters here. Neither shape is documented, so both are accepted.
+ */
+function isFormDataParseError(err: unknown): err is Error {
+  if (!(err instanceof Error)) return false;
+  if ((err as { code?: string }).code === 'ERR_FORMDATA_PARSE_ERROR') return true;
+  return /^FormData\b|decode form data/i.test(err.message);
+}
+
+/**
+ * Turn Bun's form-data parse failure into what `@nestjs/platform-express`
+ * answers the same body with — its `transformException()` maps busboy's errors
+ * to `400 Multipart: <busboy message>`, and a `multipart/*` type busboy cannot
+ * parse to `415`. Without this a truncated or malformed upload was a 500.
+ */
+function toMultipartException(err: unknown, source: Request): unknown {
+  if (!isFormDataParseError(err)) return err;
+  if (mimeTypeOf(source) !== 'multipart/form-data') {
+    return new UnsupportedMediaTypeException('Unsupported content type', { cause: err });
+  }
+  const message = err.message;
+  const busboyMessage = /final boundary/i.test(message)
+    ? 'Unexpected end of form'
+    : /boundary/i.test(message)
+      ? 'Boundary not found'
+      : /header/i.test(message)
+        ? 'Malformed part header'
+        : 'Unexpected end of form';
+  return new BadRequestException(`Multipart: ${busboyMessage}`, { cause: err });
+}
+
+/** Not a multipart request: the interceptor steps aside, as Multer does. */
+function skipsMultipart(req: MultipartRequest): boolean {
+  const source = req?.bunRequest;
+  return source !== undefined && !isMultipart(source);
+}
+
 async function readFormData(
   req: MultipartRequest,
   policy: FieldPolicy,
@@ -187,7 +249,9 @@ async function readFormData(
 
   // Memoised: a second interceptor on the same route would otherwise get
   // `Body already used` off the already-consumed Web Request.
-  const fd: FormData = await (req.__bunFormData ??= source.formData());
+  const fd: FormData = await (req.__bunFormData ??= source.formData().catch(err => {
+    throw toMultipartException(err, source);
+  }));
   const fields: Record<string, string> = {};
   const filesByField = new Map<string, BunUploadedFile[]>();
   let totalFiles = 0;
@@ -249,6 +313,7 @@ export function BunFileInterceptor(
   class MixinInterceptor implements NestInterceptor {
     intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
       const req = context.switchToHttp().getRequest<MultipartRequest>();
+      if (skipsMultipart(req)) return next.handle();
       return from(readFormData(req, { field: fieldName, maxCount: 1 }, options)).pipe(
         switchMap(({ fields, filesByField }) => {
           req.body = { ...(req.body ?? {}), ...fields };
@@ -281,6 +346,7 @@ export function BunFilesInterceptor(
         field: fieldName,
         maxCount: maxCount ?? Number.POSITIVE_INFINITY,
       };
+      if (skipsMultipart(req)) return next.handle();
       return from(readFormData(req, policy, options)).pipe(
         switchMap(({ fields, filesByField }) => {
           req.body = { ...(req.body ?? {}), ...fields };
@@ -307,6 +373,7 @@ export function BunAnyFilesInterceptor(
     intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
       const req = context.switchToHttp().getRequest<MultipartRequest>();
       const policy: FieldPolicy = { field: null, maxCount: Number.POSITIVE_INFINITY };
+      if (skipsMultipart(req)) return next.handle();
       return from(readFormData(req, policy, options)).pipe(
         switchMap(({ fields, filesByField }) => {
           req.body = { ...(req.body ?? {}), ...fields };
