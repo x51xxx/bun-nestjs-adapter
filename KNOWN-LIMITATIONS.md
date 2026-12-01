@@ -133,6 +133,27 @@ returns `null` instead. Kept on purpose — code reading `req.signedCookies.x`
 directly would break otherwise. `bun run test:upstream-e2e` filters exactly this
 case out.
 
+## Routing is express-like, not Fastify-strict
+
+**Affects:** upstream's Fastify-variant expectations about trailing slashes.
+
+Both dispatchers accept an optional trailing slash and take the first
+registered match, as express does — and report exactly that through
+`getRouteMatchingOptions()` (Nest ≥ 12.5), so `MiddlewareConsumer.exclude()`
+and `enableCsrfProtection({ exclude })` match like the router. Fastify's
+find-my-way is strict instead: it doesn't serve `/api/hooks/github/` with the
+`hooks/github` route at all. Upstream's CSRF e2e asserts that 404 for its
+Fastify variant; on Bun the request is served by that route and refused with
+403 — the Express variant's expectation, which does run. `bun run
+test:upstream-e2e` filters out the Fastify one.
+
+## Shared-port WebSockets need Bun ≥ 1.4
+
+A gateway on the HTTP port (no port, port `0`, or the HTTP port itself) never
+connects on Bun 1.3.5: `websocket.spec.ts` › "shared-port WebSocket (no explicit
+port)" times out there. Standalone ports work. CI only runs 1.4.x; `engines`
+still says `>=1.3.0`, so either raise it or fix 1.3 (see AUDIT.md, 2026-11-16).
+
 ## Response backpressure needs Bun ≥ 1.4
 
 `res.write()` returns `false` and emits `'drain'` only when Bun reads the body

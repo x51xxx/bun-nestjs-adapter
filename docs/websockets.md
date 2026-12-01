@@ -28,7 +28,16 @@ Pass the app (not the raw server) so the adapter can find the
 - **Shared port** — no port, port `0`, or a port equal to the HTTP listen port.
   The gateway path is registered with the HTTP adapter, and upgrades happen on
   the **main `Bun.serve`** via `server.upgrade()` inside the HTTP dispatcher. No
-  second listener.
+  second listener. An HTTP route on the same path (`@Get()` next to a gateway
+  on `/`, a `/:slug` route) doesn't get in the way: an upgrade request for a
+  gateway path is upgraded, any other request is routed. Nest creates gateways
+  before `listen()`, so a gateway given the HTTP port *explicitly* starts on its
+  own listener and is handed over to the HTTP server when `listen()` takes that
+  port — a client that connected in between is disconnected. If a shared-port
+  gateway already serves that path, the two share it from then on, as gateways
+  created after `listen()` would: both get every connection, each answers its
+  own messages. A gateway path under a `useStaticAssets(…, { native: true })`
+  root (`/public/ws` below `/public`) still upgrades.
 - **Standalone** — an explicit *different* port spins up its own `Bun.serve` for
   that gateway.
 

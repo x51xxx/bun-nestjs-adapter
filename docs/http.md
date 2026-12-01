@@ -55,6 +55,12 @@ populated even for a payload that fails to parse, though the request still ends
 in a 400. **No body parsing:** `{ bodyParser: false }` skips parsing entirely,
 malformed JSON included.
 
+**express body parsers** (`json()`, `urlencoded()`, `text()`) in a
+`getInstance()` chain — `getInstance().post('/hook', json(), handler)` — find
+the body already read and leave `req.body` as the adapter parsed it. There is
+no Node stream under the request, so with `{ bodyParser: false }` they can't
+read it themselves: keep the built-in parser on for such routes.
+
 ## Versioning
 
 All four Nest versioning strategies work — URI, HEADER, MEDIA_TYPE, and CUSTOM —
@@ -78,7 +84,8 @@ Every `OPTIONS` request is treated as a preflight and answered before dispatch �
 the same rule `cors` (which `@nestjs/platform-express` uses) and `@fastify/cors`
 apply; neither sniffs `Access-Control-Request-Method`. To own `OPTIONS` yourself,
 use `preflightContinue`, which applies the preflight headers and then falls
-through to normal routing:
+through to normal routing. An `origin: false` answer (CORS off for that
+request, e.g. from a delegate) also falls through, with no CORS headers:
 
 ```ts
 app.enableCors({ origin: true, preflightContinue: true });
@@ -125,6 +132,47 @@ The callback must be invoked **synchronously** — the header has to be set befo
 dispatch, so an async lookup can't be awaited. A function that calls back later
 emits no `Access-Control-Allow-Origin` and logs a warning once.
 
+To decide the *whole* options object per request, pass Nest's
+`CorsOptionsDelegate` instead. Its callback may be called asynchronously; an
+error goes to the error handler and no CORS header is written:
+
+```ts
+app.enableCors((req, callback) => {
+  callback(null, allowlist.has(req.headers.origin)
+    ? { origin: true, credentials: true }
+    : { origin: false });
+});
+```
+
+`Vary: Origin` is sent whenever the answer depends on the request's Origin —
+for a refused origin too — so a shared cache never replays one origin's answer
+to another. Only a literal `origin: '*'` omits it. An origin function and a
+`CorsOptionsDelegate` decide per request, so their responses always carry it —
+refusals included, and a function's `'*'` answer too (where the `cors` package
+drops it), since the same function may refuse the next origin.
+
+`credentials: true` with the default (or a literal `'*'`) origin sends
+`Access-Control-Allow-Origin: *`, as the `cors` package does — and the browser
+then refuses the credentialed response. That is deliberate: to allow
+credentials, list the origins, or pass `origin: true` to reflect any origin
+knowingly. (Before 0.4 the adapter reflected the Origin here, which let every
+site read credentialed responses.)
+
+## Body size limit
+
+The body parser reads any size Bun accepts (`maxRequestBodySize`, 128 MB by
+default) unless you set a limit:
+
+```ts
+const app = await NestFactory.create(AppModule, new BunHttpAdapter({ bodyLimit: '1mb' }));
+```
+
+`bodyLimit` takes bytes or a `kb` / `mb` / `gb` string (1024-based, as
+`body-parser`'s `limit`). A body over it is answered with `413`
+(`PayloadTooLargeException`): a declared `Content-Length` is refused without
+reading the body, and a chunked upload is counted as it arrives and stopped at
+the limit. Multipart bodies are left to `BunFileInterceptor` and its `limits`.
+
 ## Static assets
 
 ```ts
@@ -135,7 +183,15 @@ app.useStaticAssets(join(import.meta.dir, 'public'), {
 ```
 
 Served with `Bun.file()` (zero-copy where the OS allows). `prefix` and `index`
-are optional. Like CORS, a static mount uses the manual dispatcher.
+are optional; `prefix: '/static/'` is the same mount as `'/static'`. Like CORS,
+a static mount uses the manual dispatcher.
+
+A classic mount hides dotfiles the way `serve-static` does: a path with any
+segment starting with `.` (`/static/.env`, `/static/.git/config`) is treated as
+missing and falls through to route dispatch. `dotfiles: 'deny'` answers `403`
+instead, and `dotfiles: 'allow'` serves them — use it to publish
+`/.well-known/`. A `native: true` mount is answered by Bun's directory route,
+which serves dotfiles; keep secrets out of a natively served root.
 
 Several roots can share a prefix. They are tried in registration order and the
 first one holding the file wins; when they all miss, the request carries on to

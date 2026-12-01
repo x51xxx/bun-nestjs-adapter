@@ -8,7 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `@trishchuk/bun-nestjs-adapter` — a native Bun adapter that runs a NestJS app on `Bun.serve()` (Web Fetch API) instead of `node:http`. It implements Nest's `AbstractHttpAdapter` and `AbstractWsAdapter` end-to-end. Published source is only `src/`; everything else is tests, fixtures, and benchmarks.
 
-Runtime: **Bun ≥ 1.3.0** (CI pins 1.4.0 and also tests on 1.4.3). This is a Bun
+Runtime: **Bun ≥ 1.3.0** (CI pins 1.4.4, the current release, and also tests on 1.4.0). Nest: developed and tested against 12.5.1 (`BENCHMARK.md` predates it) (fixtures submodule tag `v12.5.1`). This is a Bun
 project — use `bun`, not `npm`/`node`.
 
 ## Commands
@@ -43,7 +43,7 @@ Benchmarks: `bun run bench` (single-adapter HTTP). `bun run bench:matrix` / `bun
 
 **Request/response are shims, not real Node objects.** `bunReqToShim()` turns a Web `Request` into an Express-flavoured `req` (`.params`, `.query`, `.headers`, EventEmitter for `'close'`). `makeBunResponse()` builds a `res` that **buffers** and only settles a `Promise<Response>` via `res._resolve(new Response(...))` — there is no socket write. `attachWritableShim()` lazily upgrades a response to a streaming `ReadableStream` the first time `write`/`writeHead` is called (SSE, `StreamableFile`, Node `Readable`). When editing `reply()`/`end()`, preserve the "buffered until streamed" contract.
 
-**WebSocket** (`src/adapters/bun-ws-adapter.ts`): `BunWsAdapter.create()` picks one of two modes. **Shared-port** (port `0`/undefined, or equal to the HTTP listen port) registers the gateway path in `BunHttpAdapter.wsPaths`, and the HTTP adapter performs the upgrade inside its own dispatcher via `server.upgrade()` (both the native-routes hot path and the manual `fetch` path funnel WS-upgrade requests to one lookup site). **Standalone** (an explicit *different* port) spins up its own `Bun.serve` (`startBunServer`). `BunWsClient`/`BunWsServer` are EventEmitter shims mapping Bun's ws callbacks to the Node-`ws` contract; native pub/sub is exposed via `subscribe`/`publish`.
+**WebSocket** (`src/adapters/bun-ws-adapter.ts`): `BunWsAdapter.create()` picks one of two modes. **Shared-port** (port `0`/undefined, or equal to the HTTP listen port) registers the gateway path in `BunHttpAdapter.wsPaths`, and the HTTP adapter performs the upgrade inside its own dispatcher via `server.upgrade()` (both the native-routes hot path and the manual `fetch` path call one `tryWebSocketUpgrade()`; a native route handler must upgrade *in place* — Bun does not fall through to `fetch` when a route returns `undefined`, it fails the request). Gateways are created during `init()`, before `listen()`, so an explicit port equal to the HTTP port starts standalone and leaves a claim in `BunHttpAdapter.wsPortClaims` that `listen()` redeems by handing the paths over to `wsPaths`. **Standalone** (an explicit *different* port) spins up its own `Bun.serve` (`startBunServer`). `BunWsClient`/`BunWsServer` are EventEmitter shims mapping Bun's ws callbacks to the Node-`ws` contract; native pub/sub is exposed via `subscribe`/`publish`.
 
 Important: **`bun-http-adapter.ts` must not import from `bun-ws-adapter.ts`** — the WS adapter imports `@nestjs/websockets` (an *optional* peer dependency), so importing it into the HTTP path would break HTTP-only consumers who haven't installed it. Duplicate the small helper instead (e.g. path normalization for `wsPaths` lookups).
 

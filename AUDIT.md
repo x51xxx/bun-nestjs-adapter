@@ -1116,3 +1116,152 @@ added for L7 is what makes this cheap.
 This is the fast-path/slow-path divergence class the 2026-07-26 audit called
 "the worst kind to debug", and it survived two audits because nothing had ever
 registered `@All()` and `@Get()` on the same path in a test.
+---
+
+# Audit — 2026-11-16
+
+Date: 2026-11-16 · Commit: `06b7911` (0.3.0) · Runtime: **Bun 1.4.0**; the WS
+fixes and their runtime assumptions (a route may return `undefined` after
+`upgrade()`, `stop(true)` frees the port synchronously) re-checked on **1.4.3**
+and **1.3.5**
+
+**Baseline:** `bun run test` → **352 pass / 4 skip / 0 fail**. After the fixes:
+**405 pass / 4 skip / 0 fail**, `test:fixtures` 31 pass / 0 fail.
+
+Third pass, `src/` end to end, with the WebSocket adapter and the static / CORS
+/ upload modules read in full. Each **[confirmed]** finding was reproduced on a
+live app and is pinned by a spec that fails without its fix. The middleware
+expectations were *measured* against `@nestjs/platform-express` from the
+fixtures tree, not reasoned out.
+
+## Fixed
+
+### H7 — `forRoutes()` patterns with a param or wildcard never ran **[confirmed]** · **FIXED**
+
+`createMiddlewareFactory()` treated every path as a literal prefix, so
+`forRoutes('{*splat}')`, `'admin/*splat'`, `'admin/{*splat}'` and `'admin/:id'`
+matched nothing: the middleware — an auth guard, say — was silently skipped and
+the handler answered 200. It also ignored the verb, which decides express's
+semantics: method-less `forRoutes('path')` reaches express as `app.use(path)` (a
+prefix match of the pattern), `{ path, method }` and `forRoutes(Controller)` as
+`app.get/post/all(path)` (an exact match). Now `compileMiddlewarePath()` compiles
+the pattern with the route compiler (`end: false` for the `use` form). One
+deliberate over-match: `admin/{*splat}` also runs on a bare `/admin`, which
+express skips. `tests/integration/audit-middleware-paths.spec.ts`.
+
+### H8 — WS upgrade failed when an HTTP route matched the gateway path **[confirmed]** · **FIXED**
+
+The native route handlers returned `undefined` for every upgrade request,
+counting on Bun falling through to `fetch`. Bun 1.4.0 does not — it fails the
+request with "Expected a Response object, but received 'undefined'". So the Nest
+starter layout (`@Get()` + a default-path gateway on `/`), a `/ws` gateway next
+to `@Get('ws')`, or any gateway shadowed by `/:slug`, could not connect on the
+fast path. One `tryWebSocketUpgrade()` now serves `handle()` and both
+`runBunRoute*` entry points; it upgrades in place (Bun accepts `undefined` once
+`server.upgrade()` succeeded), and an upgrade request for a path with no gateway
+runs the route. `tests/integration/audit-ws-route-collision.spec.ts`, both
+dispatchers.
+
+### H9 — `enableCors(delegate)` allowed every origin **[confirmed]** · **FIXED**
+
+Nest passes a `CorsOptionsDelegate` to the adapter unchanged; it was read as an
+options object, `.origin` of a function is `undefined`, and that fell back to
+`*`. A delegate answering `{ origin: false }` produced
+`Access-Control-Allow-Origin: *`. The delegate is now resolved per request
+(asynchronous callbacks included); its `preflightContinue` /
+`optionsSuccessStatus` apply; an error goes to the error handler with no CORS
+header. `tests/integration/audit-cors-delegate.spec.ts`.
+
+### H10 — classic static served dotfiles **[confirmed]** · **FIXED**
+
+`GET /s/.env` and `/s/.git/config` answered 200; `serve-static` (through `send`'s
+`dotfiles: 'ignore'`) answers 404. Classic mounts now take a `dotfiles` option,
+default `'ignore'` (a miss that falls through to routes), plus `'deny'` (403)
+and `'allow'`. **Behaviour change:** `/.well-known/` under a classic mount needs
+`dotfiles: 'allow'`. Native mounts are answered by Bun and still serve dotfiles
+(documented). `tests/integration/audit-static-classic.spec.ts`.
+
+### H11 — a gateway on an explicit port equal to the HTTP port never shared it **[confirmed]** · **FIXED**
+
+Nest creates gateways during `init()`, before `listen()`, so `create()` saw
+`address() === null` and started a standalone server on that port: `listen(P)`
+then failed with "port in use", or with an explicit host bound beside it and
+the gateway never saw an upgrade. The WS adapter now leaves a claim in
+`BunHttpAdapter.wsPortClaims`; `listen()` on that port redeems it — the
+standalone server is stopped (Bun releases the port synchronously) and its paths
+move into `wsPaths`. The HTTP adapter still imports nothing from the WS adapter.
+`tests/integration/audit-ws-same-port.spec.ts`.
+
+### M10 — no `Vary` on refused or reflected CORS answers · **FIXED**
+
+A RegExp / array / function origin that did *not* match sent no `Vary: Origin`
+(`cors` always does), and a reflected `Access-Control-Request-Headers` sent no
+`Vary` for itself. Fixed with the H9 spec.
+
+### M11 — trailing-slash static prefix 404'd every file on the classic mount · **FIXED**
+
+`prefix: '/s/'` is normalised to `/s`. The native route already stripped it, so
+the two modes disagreed.
+
+### M12 — `ENOTDIR` / `ENAMETOOLONG` were 500s · **FIXED**
+
+`/s/file.txt/x` and a 300-character segment are now a miss (classic) or a 404
+(native slow path, which already handled `ENOTDIR` only).
+
+### M13 — classic MIME table too small · **FIXED**
+
+Unknown extensions now take `Bun.file().type` before `application/octet-stream`;
+`.mjs`, `.webp`, `.woff2` and the rest are labelled correctly.
+
+### M14 — the package failed to load without `@nestjs/websockets` · **FIXED**
+
+The root re-exports the WS adapter, whose static `import { AbstractWsAdapter }`
+made `dist/` (ESM and CJS) throw "Cannot find module '@nestjs/websockets'" for
+HTTP-only consumers of an *optional* peer. The base class is now `require`d
+lazily (Bun provides `require` in ESM too); absent, only `new BunWsAdapter()`
+throws, with an install hint. The suite can't see this (the `paths` redirect
+always resolves the package), so `tests/unit/optional-websockets-peer.spec.ts`
+pins the source invariant; the end-to-end check is: build, copy `dist/` into a
+directory whose `node_modules` has `@nestjs/common`, `@nestjs/core`, `rxjs`,
+`reflect-metadata`, `tslib` but no `@nestjs/websockets`, and `import` /
+`require` it.
+
+### H12 — `credentials: true` with the default / `'*'` origin echoed any Origin **[confirmed]** · **FIXED**
+
+`cors` sends a literal `*` there, which the browser refuses for a credentialed
+request. The adapter reflected the request's Origin instead — on purpose, to
+"make credentials work" — so `enableCors({ credentials: true })` let every site
+read credentialed responses. Now the literal `*`, as `cors`; the two tests that
+pinned the echo (`audit-fixes.spec.ts`, `audit-h4-h5.spec.ts`) assert `*`.
+**Behaviour change:** apps that relied on it must list their origins (or pass
+`origin: true` to reflect knowingly).
+
+### M15 — no request-body size limit · **FIXED (opt-in)**
+
+Any JSON body up to Bun's 128 MB `maxRequestBodySize` was read; body-parser
+stops at its `limit` (100 kB default) with a 413. Now
+`new BunHttpAdapter({ bodyLimit: '1mb' })` (bytes or a `kb`/`mb`/`gb` string):
+a declared `Content-Length` over it is refused unread, any other body is read
+with a running count — so a chunked upload stops at the limit too — and both
+answer `PayloadTooLargeException`. Unset by default so existing apps keep their
+behaviour. `tests/integration/audit-body-limit.spec.ts`, both dispatchers.
+
+## Open
+
+- **Shared-port WebSockets don't work on Bun 1.3.5** — already at `06b7911`:
+  `websocket.spec.ts` › "shared-port WebSocket (no explicit port)" times out
+  there (and so does the new H11 spec, which uses the same mode). `engines`
+  says `>=1.3.0` while CI only runs 1.4.x. Either raise `engines` or fix 1.3.
+
+- **`BunFileInterceptor` answers 500** to a malformed multipart body or a
+  non-multipart one (`formData()` throws `TypeError`); express gives 400 /
+  leaves `req.file` undefined.
+- **WS: one error rethrown by a filter silences that client** for the rest of
+  the connection — no `catchError` inside the `mergeMap`, which upstream has.
+- Low: unserialisable WS responses aren't caught; non-JSON frames are logged at
+  error level (a log-flood vector); `/s//file.txt` differs between native fast
+  and slow paths; `res.cookie(…, { signed: true })` without a secret writes it
+  unsigned (express throws); tampered signed cookies stay in `req.cookies`;
+  repeated / nested multipart fields keep only the last value; classic static
+  ignores `maxAge` / `setHeaders` / `etag` / `redirect`; body-read failures and
+  static-chain errors bypass `setErrorHandler()`.

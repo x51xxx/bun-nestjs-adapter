@@ -17,7 +17,10 @@ Key capabilities:
 - WebSocket via `BunWsAdapter` with Bun's native pub/sub (`subscribe` / `unsubscribe` / `publish`).
 
 Runtime requirement: **Bun ≥ 1.3.0** (engines field says `>=1.3.0`; CI pins
-`1.4.0` and also runs the test suite on `1.4.3`).
+`1.4.4`, the current release, and also runs the test suite on `1.4.0`, the oldest
+1.4.x kept green).
+Nest: developed and tested against **12.5.1** (the fixtures
+submodule tag); the peer range stays `^10 || ^11 || ^12`.
 
 ---
 
@@ -54,6 +57,8 @@ src/                          # Published source
     response.ts               # makeBunResponse, writable/SSE shim, toResponseInit
     cookies.ts                # parse/sign/unsign cookies
     cors.ts                   # CorsOptions + applyCorsHeaders
+    nest-version.ts           # facts about the installed Nest (the `$/` escape, ≥ 12.5)
+    optional-peer.ts          # isMissingPackageError for the lazy @nestjs/websockets require
     versioning.ts             # applyVersionFilter (HEADER/MEDIA_TYPE/CUSTOM)
     views.ts                  # renderTemplate (ejs/hbs/pug, lazy imports)
     optional-engines.d.ts     # minimal types for untyped optional peers (ejs, pug)
@@ -116,6 +121,7 @@ fixtures/
 scripts/
   fixtures-install.sh         # Clone submodule + npm ci + build upstream packages
   fixtures-update.sh          # Bump submodule to origin/master
+  keep-peer-require.ts        # tsup plugin: plain require() of the optional WS peer
 ```
 
 ---
@@ -211,7 +217,7 @@ The preload:
 - These load AppModules from the `fixtures/nestjs-nest/` git submodule and boot them with `BunHttpAdapter`.
 - Requires `bun run fixtures:install` first (clones submodule, runs `npm ci --legacy-peer-deps`, builds upstream packages).
 - Some fixture areas are intentionally skipped (see `KNOWN-LIMITATIONS.md`).
-- The submodule is pinned to a **release tag** (currently `v12.1.2`), not master. `fixtures:update` moves it to master; to pin a tag instead, `git checkout <tag>` inside the submodule, `git add fixtures/nestjs-nest` in the parent **before** `fixtures:install` (which runs `git submodule update` and would revert an unstaged checkout).
+- The submodule is pinned to a **release tag** (currently `v12.5.1`), not master. `fixtures:update` moves it to master; to pin a tag instead, `git checkout <tag>` inside the submodule, `git add fixtures/nestjs-nest` in the parent **before** `fixtures:install` (which runs `git submodule update` and would revert an unstaged checkout).
 
 ### Upstream e2e specs (`bun run test:upstream-e2e`)
 - Runs nestjs/nest's `integration/security/e2e` and `integration/cookies/e2e` unmodified; `tests/upstream-e2e/swap-adapter.ts` (a preload) `mock.module`s `@nestjs/platform-express` / `-fastify` to `BunHttpAdapter`.
@@ -250,6 +256,8 @@ The root `tsconfig.json` contains a **mandatory** `paths` block that redirects e
 ### `tsup.config.ts` externals
 `@nestjs/*`, `rxjs`, `tslib`, `bun`, and `node:*` modules are listed as `external` so they are not bundled into `dist/`. Published packages resolve them through the consumer's `node_modules` at runtime.
 
+The optional `@nestjs/websockets` peer is loaded with a lazy `require()`, which esbuild rewrites to its `__require` shim. Bun's bundler doesn't follow the shim, so a consumer's `bun build --compile` left the peer out even when installed. The `keepPeerRequire` plugin (`scripts/keep-peer-require.ts`) restores the plain call in both bundles and fails the build if it can't find it.
+
 ---
 
 ## Commit and release conventions
@@ -283,14 +291,15 @@ perf(adapter): drop Headers proxy in favour of eager copy
 Runs on push/PR to `main`:
 1. **Lint + Typecheck** — `bun run lint`, `bun run typecheck`
 2. **Build** — `bun run build` + upload `dist/` artifact
-3. **Test (own integration suite)** — `bun test --preload ... --coverage`, as a
-   matrix over Bun `1.4.0` and `1.4.3` (`fail-fast: false`); Codecov is uploaded
-   from the `1.4.0` leg only, since both legs cover the same lines
+3. **Test (own integration + unit suites)** — `bun test --preload ... --coverage
+   tests/integration/ tests/unit/`, as a
+   matrix over Bun `1.4.0` and `1.4.4` (`fail-fast: false`); Codecov is uploaded
+   from the `1.4.4` leg only, since both legs cover the same lines
 4. **Compatibility (upstream fixtures)** — `fixtures-install.sh` + `bun run test:fixtures`
 5. **Bench smoke** — `bun run bench:quick`
 
-Bun `1.4.0` is pinned across every job; the **Test** job additionally runs the
-suite on `1.4.3`, the current release. Both versions are pinned deliberately — a
+Bun `1.4.4`, the current release, is pinned across every job; the **Test** job
+additionally runs the suite on `1.4.0`, the oldest 1.4.x kept green. Both versions are pinned deliberately — a
 floating `latest` turns an upstream regression into a red build on an unrelated
 PR. Adding a version is a deliberate act: run the suite against it locally
 first.
