@@ -1,4 +1,5 @@
 import { defineConfig } from 'tsup';
+import { keepPeerRequire } from './scripts/keep-peer-require';
 
 export default defineConfig({
   entry: ['src/index.ts'],
@@ -11,6 +12,10 @@ export default defineConfig({
   // Decorator metadata is critical for Nest DI; tsup uses the TS compiler when
   // experimentalDecorators is on, so we leave the host tsconfig in charge.
   target: 'es2022',
+  // Keep the lazy `require`s — the optional WS peer, and the Nest version probe
+  // in http/nest-version.ts — visible to a consumer's `bun build --compile`;
+  // see scripts/keep-peer-require.ts.
+  plugins: [keepPeerRequire(['@nestjs/websockets', '@nestjs/core/package.json'])],
   external: [
     '@nestjs/common',
     '@nestjs/core',
