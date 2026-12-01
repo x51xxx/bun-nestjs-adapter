@@ -141,15 +141,16 @@ describe('audit fix #4 — CORS origin variants', () => {
     }
   });
 
-  it('origin: "*" + credentials: true echoes Origin (browser rejects "*")', async () => {
+  // Audit 2026-11-16: this used to echo the Origin, which let any site read
+  // credentialed responses. `cors` sends the literal `*`, which the browser
+  // refuses for a credentialed request — the safe outcome.
+  it('origin: "*" + credentials: true sends a literal "*", like cors', async () => {
     const ctx = await bootCors({ origin: '*', credentials: true });
     try {
       const res = await fetch(`${ctx.baseUrl}/`, {
         headers: { Origin: 'https://safe.example.com' },
       });
-      expect(res.headers.get('access-control-allow-origin')).toBe(
-        'https://safe.example.com',
-      );
+      expect(res.headers.get('access-control-allow-origin')).toBe('*');
       expect(res.headers.get('access-control-allow-credentials')).toBe('true');
     } finally {
       await ctx.app.close();

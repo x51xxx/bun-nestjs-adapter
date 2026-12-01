@@ -81,6 +81,67 @@ export interface RequestShimContext {
    * genuinely sits behind a proxy that rewrites the header.
    */
   trustProxy: boolean;
+  /**
+   * Largest body the parser reads, in bytes; `null` (the default) reads any
+   * size Bun accepts (`maxRequestBodySize`, 128 MB unless configured). Set via
+   * `new BunHttpAdapter({ bodyLimit })`.
+   */
+  bodyLimit: number | null;
+}
+
+/**
+ * The body was larger than `bodyLimit`. The dispatcher answers it with 413, as
+ * `body-parser` does for its `limit`.
+ */
+export class BodyTooLargeError extends Error {
+  override readonly name = 'PayloadTooLargeError';
+  constructor(readonly limit: number) {
+    super('request entity too large');
+  }
+}
+
+const SIZE_UNITS: Record<string, number> = {
+  b: 1,
+  kb: 1024,
+  mb: 1024 ** 2,
+  gb: 1024 ** 3,
+};
+
+/** `1024`, `'100kb'`, `'1.5mb'` → bytes (1024-based, like `body-parser`'s `limit`). */
+export function parseByteSize(value: number | string): number {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value < 0) {
+      throw new TypeError(`Invalid body limit: ${value}`);
+    }
+    return Math.floor(value);
+  }
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(b|kb|mb|gb)?\s*$/i.exec(value);
+  if (!m) throw new TypeError(`Invalid body limit: '${value}'`);
+  return Math.floor(Number(m[1]) * SIZE_UNITS[(m[2] ?? 'b').toLowerCase()]);
+}
+
+/**
+ * Read a body, giving up as soon as it passes `limit` bytes. Counting the
+ * chunks rather than trusting `Content-Length` is what covers a chunked upload,
+ * which declares no length at all. `null` = over the limit.
+ */
+async function readLimited(raw: Request, limit: number): Promise<Buffer | null> {
+  const stream = raw.body;
+  if (!stream) return Buffer.alloc(0);
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks, total);
 }
 
 /** Bun's peer-address lookup, available on both dispatch paths. */
@@ -204,7 +265,47 @@ export async function parseRequestBody(
       return { body: undefined, error: asSyntaxError(err) };
     }
   }
-  const buf = Buffer.from(await raw.arrayBuffer());
+  return parseBodyBuffer(
+    Buffer.from(await raw.arrayBuffer()),
+    contentType,
+    rawBodyEnabled,
+  );
+}
+
+/**
+ * UTF-8 text of `buf`, minus a leading byte-order mark. `Request.json()` (the
+ * unbuffered path) skips one, and so does body-parser; `JSON.parse` doesn't,
+ * so the same payload was a 400 whenever it took the buffered path — with
+ * `bodyLimit` or `rawBody` on, or chunked.
+ */
+function utf8WithoutBom(buf: Buffer): string {
+  const bom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf;
+  return buf.toString('utf8', bom ? 3 : 0);
+}
+
+/**
+ * Parse bytes already read, by content-type. The bytes stay on the request as
+ * `rawBody` only in raw-body mode, as with express: kept otherwise, a buffered
+ * JSON body — any body under `bodyLimit`, or a chunked one — carried a second
+ * full copy of the payload for the rest of the request.
+ */
+function parseBodyBuffer(
+  buf: Buffer,
+  contentType: string,
+  rawBodyEnabled: boolean,
+): ParsedBody {
+  const parsed = parseBufferedBody(buf, contentType, rawBodyEnabled);
+  if (rawBodyEnabled || parsed.rawBody === undefined) return parsed;
+  const { rawBody: _dropped, ...rest } = parsed;
+  return rest;
+}
+
+function parseBufferedBody(
+  buf: Buffer,
+  contentType: string,
+  rawBodyEnabled: boolean,
+): ParsedBody {
+  const isJson = isJsonContentType(contentType);
   if (buf.length === 0) {
     // An empty-but-present body must still materialise `rawBody` in rawBody
     // mode — signature/webhook verification expects an empty Buffer over a
@@ -214,7 +315,7 @@ export async function parseRequestBody(
   }
   if (isJson) {
     try {
-      const body = JSON.parse(buf.toString('utf8'));
+      const body = JSON.parse(utf8WithoutBom(buf));
       if (violatesStrictJson(body)) {
         return { body: undefined, rawBody: buf, error: strictJsonError() };
       }
@@ -264,7 +365,16 @@ export async function resolveRequestBody(
   // hands one back for a request that declared the type and sent nothing.
   if (!raw.body) return isJson ? emptyJsonBody() : NO_BODY;
   if (!ctx.rawBodyEnabled && !isJson && len === '0') return NO_BODY;
-  return parseRequestBody(raw, ctype, ctx.rawBodyEnabled, len);
+  const limit = ctx.bodyLimit;
+  if (limit === null) return parseRequestBody(raw, ctype, ctx.rawBodyEnabled, len);
+  // A declared length over the limit is refused unread; anything else is read
+  // with a running count, so a chunked or lying upload stops at the limit too.
+  if (len !== undefined && Number(len) > limit) {
+    return { body: undefined, error: new BodyTooLargeError(limit) };
+  }
+  const buf = await readLimited(raw, limit);
+  if (buf === null) return { body: undefined, error: new BodyTooLargeError(limit) };
+  return parseBodyBuffer(buf, ctype, ctx.rawBodyEnabled);
 }
 
 /**
@@ -281,6 +391,25 @@ export async function maybeParseBody(
   if (parsed.body !== undefined) req.body = parsed.body;
   if (parsed.rawBody !== undefined) req.rawBody = parsed.rawBody;
   if (parsed.error !== undefined) req.bodyParseError = parsed.error;
+  if (parsed !== NO_BODY || raw.bodyUsed) markBodyConsumed(req);
+}
+
+/**
+ * Tell express's body parsers the body has been read. `getInstance().post(
+ * '/hook', json(), handler)` ran `json()`, which waits for `data`/`end` events
+ * the request shim never emits — the request hung. body-parser 2 skips a
+ * request `on-finished` calls finished (`complete` and no longer `readable`),
+ * body-parser 1 one flagged `_body`; both then leave `req.body` as parsed here.
+ */
+function markBodyConsumed(req: BunRequest): void {
+  const flags = req as BunRequest & {
+    complete?: boolean;
+    readable?: boolean;
+    _body?: boolean;
+  };
+  flags.complete = true;
+  flags.readable = false;
+  flags._body = true;
 }
 
 /** Bun's native-route request: a Web `Request` with `params` filled by the matcher. */
@@ -451,5 +580,6 @@ export async function buildFetchRequest(
     server,
   );
   if (bodyParseError !== undefined) req.bodyParseError = bodyParseError;
+  if (parsed !== NO_BODY || raw.bodyUsed) markBodyConsumed(req);
   return req;
 }

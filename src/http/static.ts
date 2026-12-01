@@ -14,6 +14,33 @@ export interface StaticEntry {
    * but the entry no longer forces the manual `fetch` dispatcher.
    */
   native: boolean;
+  /**
+   * What a classic mount does with a path that has a segment starting with
+   * `.` — `serve-static`'s option, with its default `'ignore'`: treat it as
+   * missing (fall through to routes), `'deny'` answers 403, `'allow'` serves
+   * it. A native root is answered by Bun, which serves dotfiles.
+   */
+  dotfiles: StaticDotfiles;
+}
+
+export type StaticDotfiles = 'allow' | 'deny' | 'ignore';
+
+/**
+ * Filesystem errors that mean "this path names no file", not "the server is
+ * broken": a segment under a regular file (`/s/file.txt/x`) is `ENOTDIR`, an
+ * over-long segment `ENAMETOOLONG`. Both used to surface as a 500.
+ */
+const MISSING_FILE_CODES = new Set(['ENOENT', 'ENOTDIR', 'ENAMETOOLONG']);
+
+function isMissingFile(err: unknown): boolean {
+  return MISSING_FILE_CODES.has((err as NodeJS.ErrnoException)?.code ?? '');
+}
+
+/** `/static/` → `/static`; `/` and `''` stay the root. */
+export function normalizeStaticPrefix(prefix: string): string {
+  const withSlash = prefix.startsWith('/') ? prefix : '/' + prefix;
+  const trimmed = withSlash.replace(/\/+$/, '');
+  return trimmed === '' ? '/' : trimmed;
 }
 
 export const STATIC_MIME: Record<string, string> = {
@@ -98,6 +125,16 @@ export async function serveStatic(
     finishEmpty(res, 403);
     return true;
   }
+  // `send` decides on the requested path's own segments (the index file it
+  // appends doesn't count), and its default hides `.env`, `.git/config` & co.
+  // Classic mounts used to serve them.
+  if (segments.some(seg => seg.startsWith('.'))) {
+    if (matched.entry.dotfiles === 'deny') {
+      finishEmpty(res, 403);
+      return true;
+    }
+    if (matched.entry.dotfiles !== 'allow') return false;
+  }
   // A trailing slash (including the bare prefix, which `matchStatic` reports as
   // `/`) asks for the directory's index file.
   if (matched.rawRel.endsWith('/')) segments.push(matched.entry.index);
@@ -134,7 +171,11 @@ export async function serveStatic(
 
     const file = Bun.file(filePath);
     const ext = extname(filePath).toLowerCase();
-    const mime = STATIC_MIME[ext] ?? 'application/octet-stream';
+    // The table pins the long-standing labels for the common types; anything
+    // else takes Bun's own lookup (`.mjs`, `.webp`, `.woff2`, …), which used to
+    // go out as `application/octet-stream` — and a browser refuses to run a
+    // module script labelled that way.
+    const mime = STATIC_MIME[ext] ?? (file.type || 'application/octet-stream');
     res.headers['content-type'] = mime;
     res.headers['content-length'] = String(stat.size);
     res.headers.etag = etag;
@@ -145,9 +186,7 @@ export async function serveStatic(
     res._resolve(new Response(file, toResponseInit(res.headers, res.statusCode || 200)));
     return true;
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return false;
-    }
+    if (isMissingFile(err)) return false;
     throw err;
   }
 }
@@ -256,8 +295,7 @@ export async function serveNativeStatic(
   try {
     stat = await fs.stat(filePath);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return finishEmpty(res, 404);
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOTDIR') return finishEmpty(res, 404);
+    if (isMissingFile(err)) return finishEmpty(res, 404);
     throw err;
   }
 

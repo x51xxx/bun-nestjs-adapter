@@ -273,9 +273,12 @@ describe('H5 — enableCors({ origin }) function shapes', () => {
     ).toBeNull();
   });
 
-  it('keeps echoing the Origin for credentials + wildcard', async () => {
-    expect(await originHeaderFor({ origin: '*', credentials: true })).toBe(
-      'https://allowed.example',
-    );
+  // Audit 2026-11-16: no longer echoed — see audit-fixes.spec.ts.
+  it('sends a literal "*" for credentials + wildcard, like cors', async () => {
+    expect(await originHeaderFor({ origin: '*', credentials: true })).toBe('*');
+  });
+
+  it('sends a literal "*" for credentials + the default origin', async () => {
+    expect(await originHeaderFor({ credentials: true })).toBe('*');
   });
 });

@@ -1,7 +1,9 @@
 import { extname, join } from 'path';
 import {
   BadRequestException,
+  HttpException,
   Logger,
+  PayloadTooLargeException,
   RequestMethod,
   VersioningOptions,
 } from '@nestjs/common';
@@ -13,28 +15,44 @@ import {
 import { NestApplicationOptions } from '@nestjs/common/interfaces/nest-application-options.interface';
 import { VersionValue } from '@nestjs/common/interfaces/version-options.interface';
 import { AbstractHttpAdapter } from '@nestjs/core';
-import { CorsOptions, applyCorsHeaders } from '../http/cors';
 import {
+  CorsOptions,
+  CorsOptionsDelegate,
+  appendVary,
+  applyCorsHeaders,
+  corsDisabled,
+  resolveCorsDelegate,
+} from '../http/cors';
+import { nestEscapesTrailingDollar } from '../http/nest-version';
+import {
+  BodyTooLargeError,
   RequestShimContext,
   buildFetchRequest,
   buildNativeRouteRequest,
   maybeParseBody,
+  parseByteSize,
 } from '../http/request';
 import { NodeWritableShim, makeBunResponse, toResponseInit } from '../http/response';
 import {
   BunRouterInstance,
   CompiledRoute,
+  type MiddlewareMatcher,
   bunRoutesLoseParams,
+  compileMiddlewareMatcher,
+  hasUndecodableParam,
   isBunNativeMethod,
-  matchesPathPrefix,
+  markUndecodableParams,
   toBunRoutePath,
+  undecodableCaptureTest,
 } from '../http/router';
 import { BunHttpServer, BunNativeRouteHandler, BunNativeRoutes } from '../http/server';
 import {
+  StaticDotfiles,
   StaticEntry,
   StaticMatch,
   bunDirRoutePath,
   matchStatic,
+  normalizeStaticPrefix,
   serveNativeStatic,
   serveStatic,
 } from '../http/static';
@@ -57,7 +75,7 @@ import { renderTemplate } from '../http/views';
 import type { BunWebSocketOptions } from '../http/ws-options';
 
 export type { BunRequest, BunResponse, BunResponseHeaders } from '../http/types';
-export type { CorsOptions } from '../http/cors';
+export type { CorsOptions, CorsOptionsDelegate } from '../http/cors';
 export type { BunWebSocketOptions } from '../http/ws-options';
 
 export interface BunHttpAdapterOptions {
@@ -67,6 +85,16 @@ export interface BunHttpAdapterOptions {
    * per gateway; a gateway on its own port takes `BunWsAdapter`'s instead.
    */
   websocket?: BunWebSocketOptions;
+  /**
+   * Largest request body the body parser reads — bytes, or a string like
+   * `'100kb'` / `'10mb'` (1024-based, as `body-parser`'s `limit`). A body over
+   * it is answered with 413 `PayloadTooLargeException`, and is counted as it
+   * is read, so a chunked upload without `Content-Length` stops at the limit
+   * too. Unset (the default) means no limit beyond Bun's own
+   * `maxRequestBodySize` (128 MB). Multipart bodies are not read by the parser;
+   * `BunFileInterceptor` has its own `limits`.
+   */
+  bodyLimit?: number | string;
 }
 
 /**
@@ -98,6 +126,13 @@ interface ServeStaticOptions {
    * and files come back with `ETag` / `Last-Modified` / conditional 304.
    */
   native?: boolean;
+  /**
+   * Classic mounts only: `'ignore'` (default, as `serve-static`) treats a path
+   * with a `.`-segment as missing, `'deny'` answers 403, `'allow'` serves it —
+   * set it to `'allow'` to publish `/.well-known/`. A native root is served by
+   * Bun's `{ dir }` route, which always serves dotfiles.
+   */
+  dotfiles?: StaticDotfiles;
 }
 
 /** `{ dir }` routes landed in Bun 1.4.0; older runtimes throw on the option. */
@@ -107,8 +142,137 @@ function supportsNativeDirRoutes(): boolean {
   return Bun.semver.satisfies(Bun.version, '>=1.4.0');
 }
 
+/** Route verbs mirrored onto `getInstance()` for express-style callers. */
+const EXPRESS_VERBS = [
+  'get',
+  'post',
+  'put',
+  'delete',
+  'patch',
+  'head',
+  'options',
+  'all',
+  'search',
+] as const;
+
+/**
+ * Whether `pattern` mounts a wildcard directly below `base` — `/api/*`,
+ * `/api/(.*)`, `/api/{*path}`, `/api/*path` under `/api` — the sibling Nest
+ * always registers next to an exact-path `$` marker.
+ */
+function isWildcardBelow(pattern: string, base: string): boolean {
+  if (!pattern.startsWith(base + '/')) return false;
+  return /^(?:\*|\(\.\*\)|\{\*)/.test(pattern.slice(base.length + 1));
+}
+
+/** The handlers of an express-style registration, arrays flattened, non-functions dropped. */
+function collectHandlers(args: unknown[]): BunRouteHandler[] {
+  return (args.flat(Number.POSITIVE_INFINITY) as unknown[]).filter(
+    (arg): arg is BunRouteHandler => typeof arg === 'function',
+  );
+}
+
+/**
+ * The leading path argument of an express-style `use()` / verb call: a path,
+ * or an array of them (`use(['/health', '/ready'], handler)`). An array of
+ * paths used to read as an array of handlers — its strings dropped — so the
+ * handler was mounted on `/` and answered every request.
+ */
+function splitPathArgument(args: unknown[]): { paths: string[]; rest: unknown[] } {
+  const first = args[0];
+  if (typeof first === 'string' || first instanceof RegExp) {
+    return { paths: [String(first)], rest: args.slice(1) };
+  }
+  if (
+    Array.isArray(first) &&
+    first.length > 0 &&
+    first
+      .flat(Number.POSITIVE_INFINITY)
+      .every(p => typeof p === 'string' || p instanceof RegExp)
+  ) {
+    return {
+      paths: (first.flat(Number.POSITIVE_INFINITY) as (string | RegExp)[]).map(String),
+      rest: args.slice(1),
+    };
+  }
+  return { paths: ['/'], rest: args };
+}
+
+/** express's `next('route')`: skip the rest of this route, try the next one. */
+const NEXT_ROUTE = 'route';
+
+/**
+ * The handlers of one express-style route registration as a single route
+ * layer, as express keeps them: they run in order through `next()` and share
+ * the `req.params` the route matched — a handler that normalises a param hands
+ * the next one the normalised value. Registered as separate routes, the manual
+ * dispatcher rebuilt `req.params` before each one while the native route map
+ * shared it, so the two disagreed. `next('route')` skips the rest, as in
+ * express.
+ */
+function chainRouteHandlers(handlers: BunRouteHandler[]): BunRouteHandler {
+  if (handlers.length === 1) return handlers[0];
+  return (req, res, next) => {
+    let idx = 0;
+    const step = (err?: unknown): void => {
+      if (err === NEXT_ROUTE || (!err && idx >= handlers.length)) {
+        next?.();
+        return;
+      }
+      if (err) {
+        next?.(err);
+        return;
+      }
+      const handler = handlers[idx++];
+      try {
+        const ret = handler(req, res, step);
+        if (isThenable(ret)) ret.then(undefined, step);
+      } catch (e) {
+        step(e);
+      }
+    };
+    step();
+  };
+}
+
+/** Path part of an absolute request URL, without the query string. */
+function pathnameOf(url: string): string {
+  const protoEnd = url.indexOf('://');
+  const start = url.indexOf('/', protoEnd === -1 ? 0 : protoEnd + 3);
+  if (start === -1) return '/';
+  const query = url.indexOf('?', start);
+  return query === -1 ? url.slice(start) : url.slice(start, query);
+}
+
+/**
+ * The exception a rejected body is answered with: 413 for one over
+ * `bodyLimit` (body-parser's `limit`), 400 for a payload that doesn't parse —
+ * both rendered by Nest's error handler like any thrown `HttpException`.
+ */
+function bodyParseException(err: Error): HttpException {
+  if (err instanceof BodyTooLargeError) return new PayloadTooLargeException(err.message);
+  return new BadRequestException(err.message);
+}
+
 function isThenable(value: unknown): value is Promise<unknown> {
   return !!value && typeof (value as { then?: unknown }).then === 'function';
+}
+
+/**
+ * Resolve a buffered response. The `Response` is built *before* the response
+ * counts as finished: its constructor throws on a status out of range, and a
+ * response already marked finished would make the error handler that catches
+ * it write nothing — the request then hung.
+ */
+function settle(response: BunResponse, built: Response): void {
+  response.finished = true;
+  response.headersSent = true;
+  response._resolve(built);
+}
+
+/** express's answer to a captured param that doesn't percent-decode. */
+function undecodableParamError(path: string): BadRequestException {
+  return new BadRequestException(`Failed to decode param in '${path}'`);
 }
 
 /**
@@ -129,8 +293,9 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
     rawBodyEnabled: false,
     cookieSecret: null,
     trustProxy: false,
+    bodyLimit: null,
   };
-  private corsOptions: CorsOptions | null = null;
+  private corsOptions: CorsOptions | CorsOptionsDelegate | null = null;
   private notFoundHandler: BunRouteHandler | null = null;
   private errorHandler: BunErrorHandler | null = null;
   /** Nest's `forceCloseConnections`: close() drops open connections. */
@@ -141,6 +306,18 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   private readonly staticAssets: StaticEntry[] = [];
   private readonly logger = new Logger(BunHttpAdapter.name);
   public readonly wsPaths = new Map<string, WsServerShim>();
+  /**
+   * `port → hand-over` for gateways created with an explicit port before the
+   * HTTP server listened (Nest creates gateways during `init()`). When
+   * `listen()` takes one of those ports, the hand-over moves the gateway from
+   * its own standalone server onto this one — the WS adapter registers it, so
+   * this module never has to import that one.
+   *
+   * The hand-over has to run *before* binding (the standalone server holds the
+   * port until it stops), so it returns an undo that `listen()` calls when the
+   * bind then fails — otherwise the gateway would be left with no server.
+   */
+  public readonly wsPortClaims = new Map<number, () => (() => void) | void>();
   private viewEngine: string | null = null;
   private viewsDir = join(process.cwd(), 'views');
 
@@ -150,6 +327,23 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
 
   constructor(private readonly adapterOptions: BunHttpAdapterOptions = {}) {
     super(undefined);
+    // `!= null`: a config object spelling "no limit" as `null` (which is what
+    // the internal default is) must not reach `parseByteSize("null")`.
+    if (adapterOptions.bodyLimit != null) {
+      this.shimCtx.bodyLimit = parseByteSize(adapterOptions.bodyLimit);
+    }
+    // `getInstance()` is what express-shaped integrations register routes on:
+    // `@nestjs/apollo` ≥ 14.2 calls `app.all(path, expressMiddleware(...))` on
+    // it (an exact route, where it used `app.use()` before). The router itself
+    // has no verbs, so that threw "app.all is not a function" at boot. Route
+    // them through the adapter, which also hot-swaps a live route map.
+    const instance = this.router as BunRouterInstance & Record<string, unknown>;
+    for (const verb of EXPRESS_VERBS) {
+      instance[verb] = (...args: unknown[]) => this[verb](...args);
+    }
+    // `instance.use(path, cors(), apollo)` likewise — through the adapter, so
+    // every handler is registered and a live server leaves the native map.
+    instance.use = (...args: unknown[]) => this.use(...args);
     this.setInstance(this.router);
   }
 
@@ -183,10 +377,34 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
     // notFoundHandler is OK to coexist with native routes — when no route
     // matches, Bun.serve falls through to the `fetch` callback, which still
     // runs our `handle()` and ends in dispatchNotFound().
+    const claim = this.wsPortClaims.get(Number(port));
+    let undoClaim: (() => void) | void = undefined;
+    if (claim) {
+      this.wsPortClaims.delete(Number(port));
+      undoClaim = claim();
+    }
     if (this.canUseNativeRoutes()) {
       this.httpServer.routes = this.buildBunRoutes();
     }
-    const server = this.httpServer.listen(port, hostnameOrCb, cb);
+    const restoreClaim = () => {
+      if (!undoClaim) return;
+      undoClaim();
+      this.wsPortClaims.set(Number(port), claim!);
+    };
+    let server: BunHttpServer;
+    try {
+      server = this.httpServer.listen(port, hostnameOrCb, cb);
+    } catch (err) {
+      // `BunHttpServer.listen()` reports a failed bind through `cb(err)` and
+      // `'error'` — and that emit throws when nobody listens for `'error'`
+      // (a direct `adapter.listen()`; Nest's own `app.listen()` subscribes).
+      restoreClaim();
+      throw err;
+    }
+    if (!this.httpServer.listening) {
+      restoreClaim();
+      return server;
+    }
     const nativeServer = this.httpServer.bunServer;
     if (nativeServer) {
       for (const wsServer of this.wsPaths.values()) {
@@ -218,6 +436,9 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       if (bunRoutesLoseParams(path)) continue;
 
       const bunPath = toBunRoutePath(path);
+      // Bun decodes a bad escape in a param to U+FFFD; this re-reads the raw
+      // captures so the route answers 400, as the manual dispatcher does.
+      const badCapture = undecodableCaptureTest(path);
       const methodHandler: Record<string, BunNativeRouteHandler> = {};
       for (const [method, handlers] of methodMap) {
         // SEARCH, QUERY and the WebDAV verbs are not valid keys on a Bun route
@@ -228,15 +449,16 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
         if (!isBunNativeMethod(method)) continue;
         // Keep a closure that reuses the prepared handler list. For a single
         // handler we run it directly; for many (versioning, ALL+specific)
-        // we walk the chain with `next()` semantics. Either way, returning
-        // `undefined` from the route handler triggers Bun to fall through
-        // to the `fetch` callback (which then renders our 404 JSON).
+        // we walk the chain with `next()` semantics. Either way the handler
+        // always settles a Response (an exhausted chain renders the 404
+        // itself) — `undefined` is only returned after a WebSocket upgrade.
         if (handlers.length === 1) {
           const h = handlers[0];
-          methodHandler[method] = (req, server) => this.runBunRouteSingle(req, h, server);
+          methodHandler[method] = (req, server) =>
+            this.runBunRouteSingle(req, h, server, badCapture);
         } else {
           methodHandler[method] = (req, server) =>
-            this.runBunRouteChain(req, handlers, server);
+            this.runBunRouteChain(req, handlers, server, badCapture);
         }
       }
       // HEAD falls back to the GET handler, matching Express and Fastify.
@@ -263,7 +485,7 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
             queue = this.router.orderedHandlers(path, req.method);
             queues.set(req.method, queue);
           }
-          return this.runBunRouteChain(req, queue, server);
+          return this.runBunRouteChain(req, queue, server, badCapture);
         };
       } else if (Object.keys(methodHandler).length > 0) {
         out[bunPath] = methodHandler;
@@ -288,6 +510,7 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       if (dirPath in out) continue;
       out[dirPath] = { dir: entry.root };
     }
+
     return out;
   }
 
@@ -302,6 +525,37 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
     });
   }
 
+  /**
+   * A route whose captured param doesn't percent-decode (`/files/%ff`) is a
+   * 400, as express's router answers ("Failed to decode param"). It used to
+   * reach the handler with the raw text as the param. Only captures count — a
+   * literal `%` in a registered path (`/label%`) decodes nothing — see
+   * `hasUndecodableParam()`. `true` once the 400 is dispatched.
+   */
+  private rejectUndecodableParams(req: BunRequest, res: BunResponse): boolean {
+    if (!hasUndecodableParam(req.params)) return false;
+    this.dispatchError(undecodableParamError(req.path), req, res);
+    return true;
+  }
+
+  /**
+   * Nest ≥ 12.5 asks how the router matches paths, so that
+   * `MiddlewareConsumer.exclude()` and `enableCsrfProtection({ exclude })` skip
+   * exactly the requests the excluded route serves. Both dispatchers match
+   * case-sensitively and accept an optional trailing slash, and the manual one
+   * takes the first registered match (as express does) rather than stripping
+   * the slash first. Without this Nest assumed an exact matcher, so
+   * `exclude: ['hooks/github/*']` also exempted `/hooks/github/` — which the
+   * `hooks/github` route serves — from CSRF checks.
+   */
+  public getRouteMatchingOptions() {
+    return {
+      caseSensitive: true,
+      ignoreTrailingSlash: true,
+      removesTrailingSlash: false,
+    };
+  }
+
   public getType(): string {
     return 'bun';
   }
@@ -310,30 +564,39 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   public override get(...args: unknown[]) {
     return this.registerRoute('GET', args);
   }
+
   public override post(...args: unknown[]) {
     return this.registerRoute('POST', args);
   }
+
   public override put(...args: unknown[]) {
     return this.registerRoute('PUT', args);
   }
+
   public override delete(...args: unknown[]) {
     return this.registerRoute('DELETE', args);
   }
+
   public override patch(...args: unknown[]) {
     return this.registerRoute('PATCH', args);
   }
+
   public override head(...args: unknown[]) {
     return this.registerRoute('HEAD', args);
   }
+
   public override options(...args: unknown[]) {
     return this.registerRoute('OPTIONS', args);
   }
+
   public override all(...args: unknown[]) {
     return this.registerRoute('ALL', args);
   }
+
   public override search(...args: unknown[]) {
     return this.registerRoute('SEARCH', args);
   }
+
   // The QUERY verb landed in Nest 12. Without this override the base
   // `AbstractHttpAdapter.query()` delegates to `this.instance.query(...)` —
   // and our `instance` is `undefined`, so a single `@QueryMethod()` route
@@ -341,17 +604,23 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   public override query(...args: unknown[]) {
     return this.registerRoute('QUERY', args);
   }
+
   public override use(...args: unknown[]) {
-    let prefix = '/';
-    let handler: unknown;
-    if (typeof args[0] === 'string') {
-      prefix = args[0];
-      handler = args[1];
-    } else {
-      handler = args[0];
+    const { paths, rest } = splitPathArgument(args);
+    // express takes any number of handlers, arrays included:
+    // `use('/graphql', cors(), json(), expressMiddleware(server))`. Taking only
+    // the first one dropped the rest, so Apollo never saw the request.
+    const handlers = collectHandlers(rest);
+    if (handlers.length === 0) return;
+    for (const handler of handlers) {
+      // `use(['/health', '/ready'], handler)` is one layer on several paths in
+      // express — it runs once for a request however many of them match. The
+      // array used to be dropped as a non-function, mounting the handler on `/`.
+      const once = paths.length > 1 ? {} : undefined;
+      for (const prefix of paths) {
+        this.router.addMiddleware(prefix, handler, undefined, once);
+      }
     }
-    if (typeof handler !== 'function') return;
-    this.router.use(prefix, handler as BunRouteHandler);
     if (this.httpServer?.listening) {
       this.reloadRoutes();
     }
@@ -398,16 +667,14 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   }
 
   private registerRoute(method: string, args: unknown[]) {
-    let path = '/';
-    let handler: unknown;
-    if (typeof args[0] === 'string' || args[0] instanceof RegExp) {
-      path = String(args[0]);
-      handler = args[1];
-    } else {
-      handler = args[0];
-    }
-    if (typeof handler !== 'function') return;
-    this.router.add(method, path, handler as BunRouteHandler);
+    const { paths, rest } = splitPathArgument(args);
+    // `getInstance().post('/hook', json(), handler)`: every handler, in order,
+    // chained through `next()` — registering only the first left `handler`
+    // out and the request ended in a 404 once `json()` called `next()`.
+    const handlers = collectHandlers(rest);
+    if (handlers.length === 0) return;
+    const chain = chainRouteHandlers(handlers);
+    for (const path of paths) this.router.add(method, path, chain);
     if (this.httpServer?.listening) {
       this.reloadRoutes();
     }
@@ -426,9 +693,11 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   public getRequestUrl(request: BunRequest) {
     return request.url;
   }
+
   public getRequestMethod(request: BunRequest) {
     return request.method;
   }
+
   public getRequestHostname(request: BunRequest) {
     return request.hostname;
   }
@@ -478,9 +747,8 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
 
     if (body === undefined || body === null) {
       response.body = null;
-      response.finished = true;
-      response.headersSent = true;
-      response._resolve(
+      settle(
+        response,
         new Response(null, toResponseInit(response.headers, response.statusCode)),
       );
       return;
@@ -490,9 +758,8 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
         response.headers['content-type'] = 'text/html; charset=utf-8';
       }
       response.body = body;
-      response.finished = true;
-      response.headersSent = true;
-      response._resolve(
+      settle(
+        response,
         new Response(body, toResponseInit(response.headers, response.statusCode)),
       );
       return;
@@ -509,9 +776,8 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       // `Blob` are complete data; only the stream can sit idle.
       if (body instanceof ReadableStream) response._disableIdleTimeout?.();
       response.body = body;
-      response.finished = true;
-      response.headersSent = true;
-      response._resolve(
+      settle(
+        response,
         new Response(
           body as BodyInit,
           toResponseInit(response.headers, response.statusCode),
@@ -528,9 +794,8 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       response.headers['content-type'] = 'application/json; charset=utf-8';
     }
     response.body = body;
-    response.finished = true;
-    response.headersSent = true;
-    response._resolve(
+    settle(
+      response,
       Response.json(body, toResponseInit(response.headers, response.statusCode)),
     );
   }
@@ -556,9 +821,8 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       (response as BunResponse & NodeWritableShim).end(message);
       return;
     }
-    response.finished = true;
-    response.headersSent = true;
-    response._resolve(
+    settle(
+      response,
       new Response(
         message ?? null,
         toResponseInit(response.headers, response.statusCode),
@@ -586,11 +850,10 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
 
   public redirect(response: BunResponse, statusCode: number, url: string) {
     if (response.finished) return;
-    response.finished = true;
-    response.headersSent = true;
     response.statusCode = statusCode || 302;
     response.headers['location'] = url;
-    response._resolve(
+    settle(
+      response,
       new Response(null, toResponseInit(response.headers, response.statusCode)),
     );
   }
@@ -598,10 +861,12 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   public setHeader(response: BunResponse, name: string, value: string) {
     response.headers[name.toLowerCase()] = String(value);
   }
+
   public getHeader(response: BunResponse, name: string) {
     const v = response.headers[name.toLowerCase()];
     return Array.isArray(v) ? v.join(', ') : v;
   }
+
   public appendHeader(response: BunResponse, name: string, value: string) {
     const key = name.toLowerCase();
     const existing = response.headers[key];
@@ -613,6 +878,7 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       response.headers[key] = [existing, String(value)];
     }
   }
+
   public isHeadersSent(response: BunResponse) {
     return response.headersSent;
   }
@@ -620,6 +886,7 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   public setErrorHandler(handler: Function, _prefix?: string) {
     this.errorHandler = handler as BunErrorHandler;
   }
+
   public setNotFoundHandler(handler: Function, _prefix?: string) {
     this.notFoundHandler = handler as BunRouteHandler;
   }
@@ -650,10 +917,14 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       native = false;
     }
     this.staticAssets.push({
-      prefix: options.prefix ?? '/',
+      // `/static/` (the express form) is the same mount as `/static`. Kept
+      // verbatim, the classic matcher looked for `/static/` + `/` and missed
+      // every file, while the native route — which strips it — served them.
+      prefix: normalizeStaticPrefix(options.prefix ?? '/'),
       root,
       index: options.index ?? 'index.html',
       native,
+      dotfiles: options.dotfiles ?? 'ignore',
     });
     // A mount registered after `listen()` has to reach the live route map:
     // a native one belongs *in* it, and a classic one has to tear it down.
@@ -677,7 +948,7 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
     if (rawBody) this.shimCtx.rawBodyEnabled = true;
   }
 
-  public enableCors(options?: CorsOptions, _prefix?: string) {
+  public enableCors(options?: CorsOptions | CorsOptionsDelegate, _prefix?: string) {
     this.corsOptions = options ?? {};
     // CORS forces the manual dispatcher, so a server already serving from the
     // native route map has to be moved off it — the same live rebuild `use()`
@@ -706,17 +977,49 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
     return this;
   }
 
-  public createMiddlewareFactory(_requestMethod: RequestMethod) {
+  public createMiddlewareFactory(requestMethod: RequestMethod) {
+    // express resolves the registration method from the verb: a real one
+    // (`forRoutes({ path, method })`, `forRoutes(Controller)`, `ALL`) maps to
+    // `app.get/post/all(path)` — an exact route match — and the method-less
+    // `forRoutes('path')` (Nest passes `-1`) to `app.use(path)`, a prefix
+    // match. The verb itself is filtered by Nest's own wrapper around the
+    // callback, so only the path semantics are ours to reproduce.
+    const exact = RequestMethod[requestMethod] !== undefined;
+    // Nest has marked exact paths with a trailing `$` since v10 (`/api$` next
+    // to `/api/*` for `forRoutes('*')` under a global prefix), but only 12.5
+    // escapes a route path that really ends in `$` (as `$/`). Before that the
+    // two read the same, so a `$` path is taken for the marker only once the
+    // same middleware is also mounted on a wildcard below it — which is how
+    // Nest always emits the marker — and stays literal otherwise.
+    const pending: { base: string; callback: Function; confirm(): void }[] = [];
     return (path: string, callback: Function) => {
-      // Nest passes patterns like '/middleware', '/middleware/(.*)' or just
-      // '*'. Strip suffixes that don't carry information for our prefix
-      // matcher in `runGlobalMiddleware`.
-      let prefix = path || '/';
-      if (prefix.endsWith('(.*)')) prefix = prefix.slice(0, -4) || '/';
-      if (prefix.endsWith('/*')) prefix = prefix.slice(0, -2) || '/';
-      if (prefix === '*') prefix = '/';
-      if (prefix.length > 1 && prefix.endsWith('/')) prefix = prefix.slice(0, -1);
-      this.router.use(prefix, callback as BunRouteHandler);
+      const pattern = path || '/';
+      for (let i = pending.length - 1; i >= 0; i--) {
+        const { base, callback: cb, confirm } = pending[i];
+        if (cb === callback && isWildcardBelow(pattern, base)) {
+          confirm();
+          pending.splice(i, 1);
+        }
+      }
+      let match: MiddlewareMatcher;
+      if (pattern.length > 1 && pattern.endsWith('$') && !nestEscapesTrailingDollar()) {
+        const asMarker = compileMiddlewareMatcher(pattern, exact);
+        const asLiteral = compileMiddlewareMatcher(pattern + '/', exact);
+        let isMarker = false;
+        match = pathname => (isMarker ? asMarker(pathname) : asLiteral(pathname));
+        pending.push({
+          base: pattern.slice(0, -1),
+          callback,
+          confirm: () => {
+            isMarker = true;
+          },
+        });
+      } else {
+        match = compileMiddlewareMatcher(pattern, exact);
+      }
+      // `callback` is the same function for every path of one registration,
+      // so it doubles as the run-once key (see `MiddlewareEntry.once`).
+      this.router.addMiddleware(pattern, callback as BunRouteHandler, match, callback);
     };
   }
 
@@ -737,18 +1040,20 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   // ---------- Bun-native routes hot path ----------
   /**
    * Single-handler Bun route — minimal allocation. Returns the Response that
-   * the handler writes via `adapter.reply/end/redirect`; `undefined` for a
-   * WS upgrade so Bun falls through to the `fetch` callback.
+   * the handler writes via `adapter.reply/end/redirect`; `undefined` once a
+   * WebSocket upgrade has been performed — see `tryWebSocketUpgrade()`.
    */
   private runBunRouteSingle(
     bunReq: Request,
     handler: BunRouteHandler,
     server?: BunServer,
+    badCapture?: (pathname: string) => boolean,
   ): Promise<Response> | undefined {
-    if (bunReq.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+    if (this.wsPaths.size !== 0 && this.tryWebSocketUpgrade(bunReq, undefined, server)) {
       return undefined;
     }
     const req = buildNativeRouteRequest(bunReq, this.shimCtx, server);
+    if (badCapture?.(req.path)) req.params = markUndecodableParams({ ...req.params });
     if (this.securityHooks.length !== 0) {
       return this.runSecuredRoute(req, bunReq, [handler], server);
     }
@@ -771,12 +1076,14 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   ): Promise<Response> {
     return new Promise<Response>(resolve => {
       const res = makeBunResponse(this, req, resolve, server);
+      if (this.rejectUndecodableParams(req, res)) return;
       try {
         const ret = handler(req, res, (err?: unknown) => {
           // `next(err)` used to be swallowed here — the argument was ignored
           // and the request fell through to a 404. The manual dispatcher has
-          // always routed it to the error handler; now both do.
-          if (err) return this.dispatchError(err, req, res);
+          // always routed it to the error handler; now both do. `'route'` is
+          // express's "skip to the next route", not an error.
+          if (err && err !== NEXT_ROUTE) return this.dispatchError(err, req, res);
           if (!res.finished) this.dispatchNotFound(req, res);
         });
         if (isThenable(ret)) {
@@ -801,11 +1108,13 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
     bunReq: Request,
     handlers: BunRouteHandler[],
     server?: BunServer,
+    badCapture?: (pathname: string) => boolean,
   ): Promise<Response | undefined> {
-    if (bunReq.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+    if (this.wsPaths.size !== 0 && this.tryWebSocketUpgrade(bunReq, undefined, server)) {
       return undefined;
     }
     const req = buildNativeRouteRequest(bunReq, this.shimCtx, server);
+    if (badCapture?.(req.path)) req.params = markUndecodableParams({ ...req.params });
     if (this.securityHooks.length !== 0) {
       return this.runSecuredRoute(req, bunReq, handlers, server);
     }
@@ -815,6 +1124,36 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       const res = makeBunResponse(this, req, resolve, server);
       this.runHandlers(handlers, req, res);
     });
+  }
+
+  /**
+   * The one WebSocket-upgrade site, shared by the `fetch` dispatcher and both
+   * native-route entry points. `true` once Bun has taken the socket — the
+   * caller then has to return `undefined`, not a Response.
+   *
+   * The native routes used to return `undefined` for every upgrade request and
+   * count on Bun falling through to `fetch`. It doesn't: a route handler that
+   * returns `undefined` without having upgraded fails the request with
+   * "Expected a Response object" (Bun 1.4.0), so a gateway whose path an HTTP
+   * route also matched — `@Get()` next to a gateway on `/`, or any `/:slug` —
+   * could never be reached. An upgrade request for a path with no gateway is
+   * an ordinary request, and runs the route.
+   */
+  private tryWebSocketUpgrade(
+    rawReq: Request,
+    pathname: string | undefined,
+    bunServer: BunServer | undefined,
+  ): boolean {
+    if (this.wsPaths.size === 0 || !bunServer) return false;
+    if (rawReq.headers.get('upgrade')?.toLowerCase() !== 'websocket') return false;
+    // wsPaths keys are stored normalized (ws-adapter's normalizePath strips a
+    // trailing slash); normalize the lookup the same way so `/ws/` matches the
+    // `/ws` gateway — matching standalone-port behaviour.
+    const matched = this.wsPaths.get(toBunRoutePath(pathname ?? pathnameOf(rawReq.url)));
+    if (!matched) return false;
+    const client = new matched.clientClass(null);
+    client.pattern = matched.path;
+    return bunServer.upgrade(rawReq, { data: { client, server: matched } });
   }
 
   /**
@@ -833,11 +1172,7 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
       maybeParseBody(req, bunReq, this.shimCtx).then(
         () =>
           req.bodyParseError
-            ? this.dispatchError(
-                new BadRequestException(req.bodyParseError.message),
-                req,
-                res,
-              )
+            ? this.dispatchError(bodyParseException(req.bodyParseError), req, res)
             : this.runHandlers(handlers, req, res),
         err => this.dispatchError(err, req, res),
       );
@@ -846,9 +1181,10 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
 
   /** Call route handlers in order, `next()` moving to the next; 404 when exhausted. */
   private runHandlers(handlers: BunRouteHandler[], req: BunRequest, res: BunResponse) {
+    if (this.rejectUndecodableParams(req, res)) return;
     let idx = 0;
     const step = (err?: unknown) => {
-      if (err) return this.dispatchError(err, req, res);
+      if (err && err !== NEXT_ROUTE) return this.dispatchError(err, req, res);
       if (res.finished) return;
       if (idx >= handlers.length) {
         return this.dispatchNotFound(req, res);
@@ -881,20 +1217,9 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
           ? rawUrl.slice(pathStart)
           : rawUrl.slice(pathStart, queryStart);
 
-    if (rawReq.headers.get('upgrade')?.toLowerCase() === 'websocket') {
-      // wsPaths keys are stored normalized (ws-adapter's normalizePath strips a
-      // trailing slash); normalize the lookup the same way so `/ws/` matches the
-      // `/ws` gateway — matching standalone-port behaviour.
-      const matched = this.wsPaths.get(toBunRoutePath(pathname));
-      if (matched && bunServer) {
-        const client = new matched.clientClass(null);
-        client.pattern = matched.path;
-        const upgraded = bunServer.upgrade(rawReq, {
-          data: { client, server: matched },
-        });
-        // Bun requires `undefined` (not a Response) after a successful upgrade.
-        if (upgraded) return undefined as unknown as Response;
-      }
+    // Bun requires `undefined` (not a Response) after a successful upgrade.
+    if (this.tryWebSocketUpgrade(rawReq, pathname, bunServer)) {
+      return undefined as unknown as Response;
     }
 
     // `req.url` must keep the query string. Slice from the path start instead
@@ -934,32 +1259,80 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
 
   /** CORS, body-parser rejection, static assets, then routes — the `fetch` path. */
   private dispatchRequest(req: BunRequest, res: BunResponse, pathname: string) {
-    if (this.corsOptions) {
-      // Every `OPTIONS` counts as a preflight — that is what `cors` (which
-      // @nestjs/platform-express uses) and `@fastify/cors` both do; neither
-      // sniffs `Access-Control-Request-Method` by default. The documented way
-      // to let your own `@Options()` handler run is `preflightContinue`,
-      // which applies the preflight headers and then falls through to normal
-      // routing.
-      const isPreflight = req.method === 'OPTIONS';
-      applyCorsHeaders(req, res, this.corsOptions, isPreflight);
-      if (isPreflight && this.corsOptions.preflightContinue !== true) {
-        res.statusCode = this.corsOptions.optionsSuccessStatus ?? 204;
-        // `cors` sets this because Safari hangs on a bodyless preflight
-        // without it. Measured on Bun 1.4.0: Bun drops the header on a 204
-        // (where the RFC forbids it) and keeps it on the 2xx an app picks via
-        // `optionsSuccessStatus` — which is the case the workaround is for.
-        res.headers['content-length'] = '0';
-        return this.end(res);
-      }
-    }
+    const cors = this.corsOptions;
+    if (cors === null) return this.dispatchAfterCors(req, res, pathname);
+    if (typeof cors !== 'function')
+      return this.corsThenDispatch(req, res, pathname, cors);
+    // `enableCors((req, callback) => …)` — Nest's `CorsOptionsDelegate`, which
+    // it hands to the adapter unchanged. It used to be read as an options
+    // object: `.origin` of a function is `undefined`, which fell back to `*`,
+    // so a delegate that refused an origin allowed every one instead. Resolved
+    // per request, like `cors` does; an error goes to the error handler (as
+    // `cors` passes it to `next(err)`) and no CORS header is written.
+    resolveCorsDelegate(cors, req).then(
+      options => {
+        // The delegate decides per request — from the Origin, typically — so
+        // every answer varies by it, a refusal (`origin: false`) included: a
+        // cache that kept the header-less refusal would serve it to an origin
+        // the delegate allows.
+        appendVary(res, 'Origin');
+        this.corsThenDispatch(req, res, pathname, options);
+      },
+      err => this.dispatchError(err, req, res),
+    );
+  }
 
+  /**
+   * Apply CORS, then route unless that ended the request as a preflight. The
+   * options can be bad enough to throw — an `optionsSuccessStatus` that
+   * `new Response()` rejects as out of range — and a throw here would leave
+   * the request pending (inside the delegate's `.then()`, as an unhandled
+   * rejection). It goes to the error handler instead, without the preflight's
+   * `Content-Length: 0`, which would cut the error body off.
+   */
+  private corsThenDispatch(
+    req: BunRequest,
+    res: BunResponse,
+    pathname: string,
+    options: CorsOptions,
+  ) {
+    let ended: boolean;
+    try {
+      ended = this.applyCors(req, res, options);
+    } catch (err) {
+      Reflect.deleteProperty(res.headers, 'content-length');
+      return this.dispatchError(err, req, res);
+    }
+    if (!ended) this.dispatchAfterCors(req, res, pathname);
+  }
+
+  /** Apply CORS headers; `true` when this ended the request as a preflight. */
+  private applyCors(req: BunRequest, res: BunResponse, options: CorsOptions): boolean {
+    if (corsDisabled(options)) return false;
+    // Every `OPTIONS` counts as a preflight — that is what `cors` (which
+    // @nestjs/platform-express uses) and `@fastify/cors` both do; neither
+    // sniffs `Access-Control-Request-Method` by default. The documented way
+    // to let your own `@Options()` handler run is `preflightContinue`,
+    // which applies the preflight headers and then falls through to normal
+    // routing; `origin: false` (CORS off for the request) falls through
+    // with no headers at all, as `cors` calls `next()` for it.
+    const isPreflight = req.method === 'OPTIONS';
+    applyCorsHeaders(req, res, options, isPreflight);
+    if (!isPreflight || options.preflightContinue === true) return false;
+    res.statusCode = options.optionsSuccessStatus ?? 204;
+    // `cors` sets this because Safari hangs on a bodyless preflight
+    // without it. Measured on Bun 1.4.0: Bun drops the header on a 204
+    // (where the RFC forbids it) and keeps it on the 2xx an app picks via
+    // `optionsSuccessStatus` — which is the case the workaround is for.
+    res.headers['content-length'] = '0';
+    this.end(res);
+    return true;
+  }
+
+  /** Body-parser rejection, static assets, then routes. */
+  private dispatchAfterCors(req: BunRequest, res: BunResponse, pathname: string) {
     if (req.bodyParseError) {
-      return this.dispatchError(
-        new BadRequestException(req.bodyParseError.message),
-        req,
-        res,
-      );
+      return this.dispatchError(bodyParseException(req.bodyParseError), req, res);
     }
 
     // 1. static assets.
@@ -1080,14 +1453,26 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   private settleBodyParseError(req: BunRequest, server?: BunServer) {
     return new Promise<Response>(resolve => {
       const res = makeBunResponse(this, req, resolve, server);
-      this.dispatchError(new BadRequestException(req.bodyParseError!.message), req, res);
+      this.dispatchError(bodyParseException(req.bodyParseError!), req, res);
     });
   }
 
   private async runGlobalMiddleware(req: BunRequest, res: BunResponse) {
+    let ran: Set<object> | undefined;
     for (const mw of this.router.middleware) {
-      if (!matchesPathPrefix(req.path, mw.prefix)) continue;
+      const params = mw.match(req.path);
+      if (params === null) continue;
+      if (mw.once) {
+        if (ran?.has(mw.once)) continue;
+        (ran ??= new Set()).add(mw.once);
+      }
       if (res.finished) return;
+      // What the pattern captured, as express hands `req.params` to a
+      // `forRoutes('admin/:id')` middleware; the route sets its own after.
+      req.params = params;
+      // A capture that doesn't decode is the 400 express answers, before the
+      // middleware does any work with — or answers for — the raw text.
+      if (hasUndecodableParam(params)) throw undecodableParamError(req.path);
       await new Promise<void>((resolveStep, rejectStep) => {
         try {
           const ret = mw.handler(req, res, (err?: unknown) => {
@@ -1112,11 +1497,14 @@ export class BunHttpAdapter extends AbstractHttpAdapter<
   ) {
     let idx = 0;
     const step = (err?: unknown) => {
-      if (err) return this.dispatchError(err, req, res);
+      // `next('route')`: on to the next matching route, as express does.
+      if (err && err !== NEXT_ROUTE) return this.dispatchError(err, req, res);
       if (res.finished) return;
       if (idx >= matches.length) return onExhausted();
       const { route, params } = matches[idx++];
       req.params = params;
+      // Per route, as express decodes each layer's params as it reaches it.
+      if (this.rejectUndecodableParams(req, res)) return;
       try {
         const ret = route.handler(req, res, step);
         if (isThenable(ret)) {

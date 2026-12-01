@@ -14,12 +14,30 @@ export interface CompiledRoute {
   order: number;
 }
 
+/**
+ * Where a middleware registration runs: `null` for a request it doesn't
+ * cover, otherwise the params its pattern captured (`forRoutes('admin/:id')`
+ * hands the middleware `req.params.id`, as platform-express does).
+ */
+export type MiddlewareMatcher = (pathname: string) => Record<string, string> | null;
+
+/** A `use()` / `forRoutes()` registration and the test that decides where it runs. */
+export interface MiddlewareEntry {
+  prefix: string;
+  handler: BunRouteHandler;
+  match: MiddlewareMatcher;
+  /**
+   * Entries sharing a key run at most once per request — the first one that
+   * matches. Nest mounts one middleware on several paths that can all match
+   * a request (`/api$` *and* `/api/*` both cover `/api/`); Nest 12.5 skips the
+   * repeats itself, earlier versions relied on express never seeing both.
+   */
+  once?: object;
+}
+
 export class BunRouterInstance {
   public readonly routes: CompiledRoute[] = [];
-  public readonly middleware: Array<{
-    prefix: string;
-    handler: BunRouteHandler;
-  }> = [];
+  public readonly middleware: MiddlewareEntry[] = [];
   /**
    * `path → method → handler[]`. Mirrors `routes` but indexed for native
    * Bun.serve `routes:` config — built once on listen().
@@ -67,8 +85,28 @@ export class BunRouterInstance {
     arr.push(handler);
   }
 
-  use(prefix: string, handler: BunRouteHandler) {
-    this.middleware.push({ prefix, handler });
+  /**
+   * Register middleware. Without a `matches` test the path is a plain prefix
+   * (`app.use('/api', …)`); `createMiddlewareFactory()` passes one compiled by
+   * `compileMiddlewarePath()` for Nest's `forRoutes()` patterns.
+   *
+   * Deliberately not called `use`: this object is what `getInstance()` hands
+   * out, and the adapter puts an express-shaped `use(path, ...handlers)` on it.
+   * A third positional `matches` parameter on `use` turned the second handler
+   * of `instance.use('/graphql', cors(), apollo)` into the path test.
+   */
+  addMiddleware(
+    prefix: string,
+    handler: BunRouteHandler,
+    match?: MiddlewareMatcher,
+    once?: object,
+  ) {
+    this.middleware.push({
+      prefix,
+      handler,
+      match: match ?? prefixMatcher(prefix),
+      once,
+    });
   }
 
   matchAll(method: string, pathname: string) {
@@ -148,11 +186,7 @@ export class BunRouterInstance {
     if (route.keys.length === 0) {
       params = EMPTY_PARAMS;
     } else {
-      params = Object.create(null);
-      for (let i = 0; i < route.keys.length; i++) {
-        const v = m[i + 1];
-        if (v !== undefined) params[route.keys[i].name] = safeDecodeURIComponent(v);
-      }
+      params = decodeCaptures(route.keys, m);
     }
     out.push({ route, params });
   }
@@ -187,7 +221,147 @@ export function safeDecodeURIComponent(value: string): string {
   }
 }
 
-export function compilePath(path: string): {
+/**
+ * Where a Nest middleware registration runs, mirroring what
+ * @nestjs/platform-express does with the same path (measured against it, see
+ * `tests/integration/audit-middleware-paths.spec.ts`):
+ *
+ *   * `forRoutes('admin/:id')` and the other method-less forms reach express as
+ *     `app.use(path)` — the *pattern* has to match a leading part of the URL,
+ *     on a segment boundary, so `admin/:id` also covers `/admin/42/edit`;
+ *   * `forRoutes({ path, method })` and `forRoutes(SomeController)` reach it as
+ *     `app.get(path)` / `app.all(path)` — an exact route match.
+ *
+ * A literal prefix keeps the cheap `matchesPathPrefix` test. Anything with a
+ * param or wildcard in it is compiled the way routes are: these patterns used
+ * to be compared as literal text, so `forRoutes('{*splat}')`,
+ * `forRoutes('admin/*splat')` or `forRoutes('admin/:id')` matched nothing and
+ * the middleware — an auth guard, say — silently never ran.
+ *
+ * Nest ≥ 12.5 marks the paths it means as exact with a trailing `$` — the
+ * global prefix itself for `forRoutes('*')` (`/api$`, next to `/api/*`), and
+ * `/api/v1$` under URI versioning. platform-express strips the marker and
+ * registers the path with `all()`, an exact match whatever the method; read
+ * literally, `/api$` matched nothing and `GET /api` skipped the middleware. A
+ * route path that really ends in `$` reaches us escaped as `$/`, so only a
+ * final `$` is the marker.
+ */
+export function compileMiddlewareMatcher(
+  path: string,
+  exact: boolean,
+): MiddlewareMatcher {
+  if (path.length > 1 && path.endsWith('$')) {
+    path = path.slice(0, -1);
+    exact = true;
+  }
+  const normalized = path.startsWith('/') ? path : '/' + path;
+  if (!exact && !/[:*({]/.test(normalized)) {
+    const prefix =
+      normalized.length > 1 && normalized.endsWith('/')
+        ? normalized.slice(0, -1)
+        : normalized;
+    return prefixMatcher(prefix);
+  }
+  const { regexp, keys } = compilePath(normalized, exact);
+  return pathname => {
+    const m = regexp.exec(pathname);
+    if (!m) return null;
+    return keys.length === 0 ? EMPTY_PARAMS : decodeCaptures(keys, m);
+  };
+}
+
+/** {@link compileMiddlewareMatcher} as a yes/no test. */
+export function compileMiddlewarePath(
+  path: string,
+  exact: boolean,
+): (pathname: string) => boolean {
+  const match = compileMiddlewareMatcher(path, exact);
+  return pathname => match(pathname) !== null;
+}
+
+/** A plain-prefix registration (`app.use('/api', …)`), which captures nothing. */
+function prefixMatcher(prefix: string): MiddlewareMatcher {
+  return pathname => (matchesPathPrefix(pathname, prefix) ? EMPTY_PARAMS : null);
+}
+
+/**
+ * Params objects holding a capture that didn't percent-decode (`/files/%ff`).
+ * express's router answers those with a 400 ("Failed to decode param") instead
+ * of running the route or middleware that captured them; the dispatchers ask
+ * {@link hasUndecodableParam} at the point they would hand the params over.
+ * Only *captures* count: a literal `%` in a registered path (`/label%`) is
+ * matched as text and decodes nothing, so it must not turn into a 400.
+ */
+const undecodableParams = new WeakSet<object>();
+
+/** `true` when one of the captures behind `params` failed to percent-decode. */
+export function hasUndecodableParam(params: object): boolean {
+  return undecodableParams.has(params);
+}
+
+/** Flag `params` as holding an undecodable capture; returns it. */
+export function markUndecodableParams<T extends object>(params: T): T {
+  undecodableParams.add(params);
+  return params;
+}
+
+function isDecodable(value: string): boolean {
+  if (value.indexOf('%') === -1) return true;
+  try {
+    decodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Decode a regex match's captures into named params, flagging a bad escape. */
+function decodeCaptures(
+  keys: { name: string }[],
+  m: RegExpExecArray,
+): Record<string, string> {
+  const params: Record<string, string> = Object.create(null);
+  let bad = false;
+  for (let i = 0; i < keys.length; i++) {
+    const v = m[i + 1];
+    if (v === undefined) continue;
+    if (!isDecodable(v)) bad = true;
+    params[keys[i].name] = safeDecodeURIComponent(v);
+  }
+  return bad ? markUndecodableParams(params) : params;
+}
+
+/**
+ * For a native-route path with captures: a test of whether a request's raw
+ * pathname holds an undecodable escape *in a capture*. Bun's matcher decodes
+ * params itself and turns a bad escape into U+FFFD, so the raw captures have
+ * to be re-read here. `undefined` for a literal path, which can't have one.
+ */
+export function undecodableCaptureTest(
+  path: string,
+): ((pathname: string) => boolean) | undefined {
+  const { regexp, keys } = compilePath(path);
+  if (keys.length === 0) return undefined;
+  return pathname => {
+    if (pathname.indexOf('%') === -1) return false;
+    const m = regexp.exec(pathname);
+    if (!m) return false;
+    for (let i = 1; i < m.length; i++) {
+      if (m[i] !== undefined && !isDecodable(m[i])) return true;
+    }
+    return false;
+  };
+}
+
+/**
+ * Compile a route pattern. `end: false` matches a leading part of the path
+ * instead of all of it — on a segment boundary, like path-to-regexp's
+ * `end: false` — which is what middleware registered through `use()` needs.
+ */
+export function compilePath(
+  path: string,
+  end = true,
+): {
   regexp: RegExp;
   keys: { name: string }[];
 } {
@@ -201,11 +375,25 @@ export function compilePath(path: string): {
     return { regexp: /^\/.*$/, keys: [] };
   }
   if (path === '/' || path === '') {
-    return { regexp: /^\/?$/, keys: [] };
+    return { regexp: end ? /^\/?$/ : /^(?:\/.*)?$/, keys: [] };
   }
   const keys: { name: string }[] = [];
   const cleaned = path.startsWith('/') ? path : '/' + path;
   const segments = cleaned.split('/').filter(Boolean);
+  // A path-to-regexp v8 optional group that isn't a whole `{*name}` segment —
+  // `/files{/*path}`, which Nest 12.5 mounts `forRoutes('*')` on for a route
+  // like `files/:id?`, or `/users{/:id}`. Split on `/`, its halves read as
+  // literal text and the middleware never ran.
+  if (hasSpanningGroup(segments)) {
+    // A trailing slash is optional here as on every other path — Nest mounts
+    // `forRoutes(SomeController)` for a root `@Get()` at `/users{/:id}/history/`
+    // while the route itself has none; compiled as written, the slash was
+    // required and the middleware skipped.
+    const trimmed =
+      cleaned.length > 1 && cleaned.endsWith('/') ? cleaned.slice(0, -1) : cleaned;
+    const source = compileGroups(trimmed, keys);
+    return { regexp: new RegExp('^' + source + (end ? '/?$' : '(?:/.*)?$')), keys };
+  }
   // Each part carries its own leading '/' so an optional wildcard can swallow
   // the separator too (`/a/{*rest}` has to match a bare `/a`).
   const parts = segments.map(seg => {
@@ -242,7 +430,7 @@ export function compilePath(path: string): {
     }
     return '/' + escapeLiteral(seg);
   });
-  const regexp = new RegExp('^' + parts.join('') + '/?$');
+  const regexp = new RegExp('^' + parts.join('') + (end ? '/?$' : '(?:/.*)?$'));
   return { regexp, keys };
 }
 
@@ -252,6 +440,61 @@ const NAMED_WILDCARD = /^\*([A-Za-z0-9_$]+)$/;
 const WHOLE_PARAM = /^:([A-Za-z0-9_$]+)(\([^)]*\))?(\?)?$/;
 /** The same, at the current position inside a longer segment. */
 const PARAM_AT = /^:([A-Za-z0-9_$]+)(\([^)]*\))?/;
+
+/**
+ * Whether a path holds a `{…}` group other than a whole `{*name}` segment. A
+ * brace inside an inline param pattern (`:id(\d{2})`) is a regex quantifier,
+ * not a group.
+ */
+function hasSpanningGroup(segments: string[]): boolean {
+  return segments.some(seg => {
+    if (OPTIONAL_WILDCARD.test(seg)) return false;
+    return /[{}]/.test(seg.replace(/\([^)]*\)/g, ''));
+  });
+}
+
+/**
+ * Compile a path with path-to-regexp v8 syntax as a whole, braces included:
+ * `{…}` is an optional group, `:name` one segment, `*name` one or more
+ * characters across segments. Used only for paths whose groups span a `/`.
+ */
+function compileGroups(path: string, keys: { name: string }[]): string {
+  let out = '';
+  let i = 0;
+  while (i < path.length) {
+    const ch = path[i];
+    if (ch === '\\' && i + 1 < path.length) {
+      out += escapeLiteral(path[i + 1]);
+      i += 2;
+      continue;
+    }
+    if (ch === '{') {
+      out += '(?:';
+      i++;
+      continue;
+    }
+    if (ch === '}') {
+      out += ')?';
+      i++;
+      continue;
+    }
+    if (ch === ':' || ch === '*') {
+      const name = /^[A-Za-z0-9_$]+/.exec(path.slice(i + 1));
+      if (name) {
+        keys.push({ name: name[0] });
+        out += ch === ':' ? '([^/]+)' : '(.+)';
+        i += 1 + name[0].length;
+        // An inline `(pattern)` is consumed, not enforced — as everywhere else.
+        const pattern = ch === ':' ? /^\([^)]*\)/.exec(path.slice(i)) : null;
+        if (pattern) i += pattern[0].length;
+        continue;
+      }
+    }
+    out += escapeLiteral(ch);
+    i++;
+  }
+  return out;
+}
 
 function escapeLiteral(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -304,6 +547,9 @@ function compileMixedSegment(seg: string, keys: { name: string }[]): string {
  */
 export function bunRoutesLoseParams(path: string): boolean {
   if (NAMED_WILDCARD_ANYWHERE.test(path)) return true;
+  // An optional group (`/users{/:id}`) is path-to-regexp syntax Bun's matcher
+  // doesn't know; it would take the braces as literal text.
+  if (hasSpanningGroup(path.split('/'))) return true;
   for (const seg of path.split('/')) {
     // Not just `startsWith(':')`: a segment that merely *contains* a param
     // (`v:major.:minor`) is one Bun's matcher does not understand either — it

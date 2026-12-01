@@ -76,11 +76,11 @@ describe('fallback dispatcher req.url', () => {
     expect(json.query).toEqual({ q: '1', x: '2' });
   });
 
-  it('handles malformed percent-encoding in a route param without a 500', async () => {
+  // Still no 500 — but since the Nest 12.5 parity pass a 400, as express
+  // answers ("Failed to decode param"), rather than the raw text as the param.
+  it('handles malformed percent-encoding in a route param with a 400, not a 500', async () => {
     const res = await fetch(`${baseUrl}/echo/%zz`, {});
-    expect(res.status).toBe(200);
-    const json = await res.json();
-    expect(json.id).toBe('%zz');
+    expect(res.status).toBe(400);
   });
 
   it('handles malformed percent-encoding in cookies without a 500', async () => {
@@ -109,6 +109,8 @@ describe('fallback dispatcher rawBody', () => {
       bodyParserEnabled: true,
       rawBodyEnabled: true,
       cookieSecret: null,
+      trustProxy: false,
+      bodyLimit: null,
     });
 
     // `{}` rather than undefined: an empty payload on a JSON route is what

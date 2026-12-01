@@ -27,8 +27,10 @@ export interface BunTlsOptions {
 }
 
 /**
- * A native `Bun.serve({ routes })` handler. Returning `undefined` makes Bun
- * fall through to the `fetch` callback (used for WS upgrades and 404s).
+ * A native `Bun.serve({ routes })` handler. `undefined` is only valid after a
+ * successful `server.upgrade()`; Bun does *not* fall through to `fetch` for it
+ * (Bun 1.4.0 fails the request with "Expected a Response object"). Fall-through
+ * to `fetch` happens only for a path or method the route map doesn't list.
  */
 export type BunNativeRouteHandler = (
   req: Request,
