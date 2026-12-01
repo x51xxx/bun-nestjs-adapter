@@ -12,6 +12,20 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from '
 import { hostname, platform, release, totalmem } from 'node:os';
 import { join } from 'node:path';
 
+/**
+ * The `@nestjs/core` every target actually loads, resolved the way they resolve
+ * it: the tsconfig `paths` redirect to the fixtures submodule's build when that
+ * is installed, root `node_modules` otherwise.
+ */
+function nestVersion(): string {
+  try {
+    const pkg = Bun.resolveSync('@nestjs/core/package.json', import.meta.dir);
+    return JSON.parse(readFileSync(pkg, 'utf8')).version ?? '?';
+  } catch {
+    return '?';
+  }
+}
+
 const ROOT = join(import.meta.dir, '..', '..');
 const TMP_DIR = join(ROOT, '.bench-runs');
 
@@ -303,6 +317,7 @@ function buildMd(runs: RunsMatrix, matrixArgs: MatrixArgs): string {
   lines.push(`- **Host**: ${hostname()} (${platform()} ${release()})  `);
   lines.push(`- **Total RAM**: ${(totalmem() / 1024 ** 3).toFixed(1)} GB  `);
   lines.push(`- **Bun**: ${bunVersion}  `);
+  lines.push(`- **NestJS**: ${nestVersion()}  `);
   lines.push(`- **Runs per (size × protocol)**: ${matrixArgs.runs}  `);
   lines.push(`- **Protocols**: ${matrixArgs.protocols.join(', ')}  `);
   lines.push(
