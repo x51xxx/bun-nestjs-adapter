@@ -32,7 +32,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.4
       # `SocketDev/socket-security-action` was deleted upstream — the repo 404s.
       # GitHub resolves every `uses:` ref during "Prepare all required actions",
       # before any step `if:` is evaluated, so the dead ref failed this job even
@@ -58,7 +58,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - name: Snyk test
         if: env.SNYK_TOKEN != ''
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.4.0
+          bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       # bun audit was added in 1.2; warn-only so PRs don't gate on it.
       - name: bun audit (high)
