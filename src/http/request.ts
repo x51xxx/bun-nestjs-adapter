@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { Readable } from 'stream';
 import { parseCookies } from './cookies';
 import { BunRequest, EMPTY_PARAMS, EMPTY_QUERY } from './types';
 
@@ -66,6 +67,93 @@ function hostnameOf(host: string): string {
   }
   const colon = host.indexOf(':');
   return colon === -1 ? host : host.slice(0, colon);
+}
+
+/**
+ * The Node `Readable` a request body is exposed as, created on first use. Kept
+ * under a symbol so the shim's own surface stays Express-shaped.
+ */
+const BODY_STREAM = Symbol('bun-nestjs-adapter.bodyStream');
+
+type StreamableRequest = BunRequest & {
+  [BODY_STREAM]?: Readable;
+  emit(event: string | symbol, ...args: unknown[]): boolean;
+  readableEnded?: boolean;
+  complete?: boolean;
+};
+
+/**
+ * The body as a Node stream, so code written against `http.IncomingMessage`
+ * can `req.pipe()` it — Multer above all, which `FileInterceptor` from
+ * `@nestjs/platform-express` runs as `req.pipe(busboy)`. A body that is gone
+ * already (parsed by the adapter, or taken by a custom Multer `streamHandler`
+ * that read `req.bunRequest.body` itself) reads as empty, the way an
+ * `IncomingMessage` a body parser drained does.
+ *
+ * A stream error — the client went away mid-upload — is re-emitted on the
+ * request for whoever listens there (Multer does), and dropped otherwise: the
+ * abort reaches the request as `'close'` anyway, and an unheard `'error'`
+ * would take the process down.
+ */
+function bodyStream(req: StreamableRequest): Readable {
+  const existing = req[BODY_STREAM];
+  if (existing) return existing;
+  const body = req.bunRequest.body;
+  const stream =
+    body && !req.bunRequest.bodyUsed && !body.locked
+      ? Readable.fromWeb(body as unknown as Parameters<typeof Readable.fromWeb>[0])
+      : Readable.from([]);
+  stream.on('error', err => {
+    try {
+      req.emit('error', err);
+    } catch {
+      // Nobody listens for 'error' on the request.
+    }
+  });
+  stream.once('end', () => {
+    req.readableEnded = true;
+    req.complete = true;
+  });
+  req[BODY_STREAM] = stream;
+  return stream;
+}
+
+/*
+ * The `IncomingMessage` stream methods Multer calls. Module-level and bound
+ * through `this`, so a request that never streams pays a property write, not a
+ * closure. There is deliberately no `read()`: `isNodeReadable()` (streaming.ts)
+ * keys on `pipe` + `read`, and a request is not a response body.
+ */
+function requestPipe<T extends NodeJS.WritableStream>(
+  this: StreamableRequest,
+  destination: T,
+  options?: { end?: boolean },
+): T {
+  return bodyStream(this).pipe(destination, options);
+}
+
+/**
+ * Multer's `done()` runs `req.unpipe(busboy)` and `req.resume()` on every
+ * request — success, limit or abort — so these must exist even when the body
+ * was never piped (a custom `streamHandler` that fed busboy itself).
+ */
+function requestUnpipe(
+  this: StreamableRequest,
+  destination?: NodeJS.WritableStream,
+): StreamableRequest {
+  this[BODY_STREAM]?.unpipe(destination);
+  return this;
+}
+
+/** Flowing with no `'data'` listener discards the rest of the body: a drain. */
+function requestResume(this: StreamableRequest): StreamableRequest {
+  this[BODY_STREAM]?.resume();
+  return this;
+}
+
+function requestPause(this: StreamableRequest): StreamableRequest {
+  this[BODY_STREAM]?.pause();
+  return this;
 }
 
 /** Adapter state the request builders need — passed by value, no class coupling. */
@@ -493,6 +581,10 @@ function createRequestShim(
     // SseStream's commitHeaders touches `req.socket.setKeepAlive/setNoDelay`,
     // and Nest 12's sse() listens for 'close' on it — see makeNoopSocket().
     socket: makeNoopSocket(reqEmitter),
+    pipe: requestPipe,
+    unpipe: requestUnpipe,
+    resume: requestResume,
+    pause: requestPause,
   });
   return req;
 }
