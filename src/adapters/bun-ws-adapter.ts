@@ -1,10 +1,9 @@
 import { EventEmitter } from 'events';
-import { Logger } from '@nestjs/common';
-import { AbstractWsAdapter } from '@nestjs/websockets';
-import { MessageMappingProperties } from '@nestjs/websockets/gateway-metadata-explorer';
+import { type INestApplicationContext, Logger } from '@nestjs/common';
 import type { ServerWebSocket, WebSocketHandler } from 'bun';
 import { EMPTY, Observable, fromEvent } from 'rxjs';
 import { filter, first, mergeMap, share, takeUntil } from 'rxjs/operators';
+import { isMissingPackageError } from '../http/optional-peer';
 import { emitAbnormalClose } from '../http/server';
 import { BunServer, WsUpgradeData } from '../http/types';
 import { BunWebSocketOptions, pickWebSocketOptions } from '../http/ws-options';
@@ -51,6 +50,8 @@ interface BunHttpAdapterLike {
       }
     | undefined;
   wsPaths: Map<string, BunWsServer>;
+  /** See `BunHttpAdapter.wsPortClaims`; absent on adapter versions without it. */
+  wsPortClaims?: Map<number, () => (() => void) | void>;
 }
 
 // Widen `on` to a `Function` callback so the classes satisfy AbstractWsAdapter's
@@ -147,10 +148,37 @@ export class BunWsServer extends EventEmitter {
   public bunServer: BunServer | null = null;
   /** Constructor used by the shared-port HTTP dispatcher to mint clients. */
   public readonly clientClass = BunWsClient;
+  /**
+   * Servers that get every event this one emits: a gateway merged onto this
+   * path when the HTTP server took its port — see `mergeWsServer()`.
+   */
+  public readonly mirrors = new Set<BunWsServer>();
 
   constructor(path: string) {
     super();
     this.path = path;
+  }
+
+  override emit(event: string | symbol, ...args: any[]): boolean {
+    if (this.mirrors.size === 0) return super.emit(event, ...args);
+    // An `'error'` nobody listens for throws; emit it only where somebody does,
+    // and throw only when nobody does anywhere — as one EventEmitter would.
+    let handled = false;
+    if (event !== 'error' || super.listenerCount(event) > 0) {
+      handled = super.emit(event, ...args);
+    }
+    for (const mirror of this.mirrors) {
+      if (event === 'error' && mirror.listenerCount(event) === 0) continue;
+      handled = mirror.emit(event, ...args) || handled;
+    }
+    if (event === 'error' && !handled) return super.emit(event, ...args);
+    return handled;
+  }
+
+  override listenerCount(event: string | symbol, listener?: Function): number {
+    let count = super.listenerCount(event, listener);
+    for (const mirror of this.mirrors) count += mirror.listenerCount(event, listener);
+    return count;
   }
 
   /**
@@ -171,6 +199,40 @@ export class BunWsServer extends EventEmitter {
     this.clients.clear();
     if (cb) cb();
   }
+}
+
+/**
+ * Let `primary` (the server that receives connections) serve `secondary`'s
+ * gateway as well: every event `primary` emits is emitted on `secondary` too,
+ * so its listeners stay live — one added, removed or `once()`d later through
+ * the gateway's `@WebSocketServer()` handle behaves as on any server — and
+ * `secondary`'s `clients` and `bunServer` read through to `primary`'s, so that
+ * handle sees the connected clients and can `publish()`. Returns the undo.
+ */
+function mergeWsServer(primary: BunWsServer, secondary: BunWsServer): () => void {
+  primary.mirrors.add(secondary);
+  const own = { clients: secondary.clients, bunServer: secondary.bunServer };
+  for (const key of ['clients', 'bunServer'] as const) {
+    Object.defineProperty(secondary, key, {
+      configurable: true,
+      enumerable: true,
+      get: () => primary[key],
+      set: (value: never) => {
+        primary[key] = value;
+      },
+    });
+  }
+  return () => {
+    primary.mirrors.delete(secondary);
+    for (const key of ['clients', 'bunServer'] as const) {
+      Object.defineProperty(secondary, key, {
+        configurable: true,
+        enumerable: true,
+        writable: true,
+        value: own[key],
+      });
+    }
+  };
 }
 
 // Standalone-port handlers — the shared-port equivalents live in http/server.ts
@@ -202,9 +264,73 @@ const STANDALONE_WEBSOCKET_HANDLERS: WebSocketHandler<WsUpgradeData> = {
 };
 
 /**
+ * `@nestjs/websockets` is an optional peer, but this module is re-exported from
+ * the package root, so a static `import { AbstractWsAdapter }` made the whole
+ * package — HTTP adapter included — fail to load without it ("Cannot find
+ * package '@nestjs/websockets'"). The base class is resolved with `require`
+ * instead (Bun provides it in ESM as well as CJS): present, it is the real
+ * `AbstractWsAdapter`, the same module instance an `import` would yield; absent,
+ * only constructing `BunWsAdapter` fails, with an actionable message.
+ */
+function loadAbstractWsAdapter(): typeof WsAdapterBase {
+  try {
+    return require('@nestjs/websockets').AbstractWsAdapter;
+  } catch (err) {
+    const cause = err;
+    // Still deferred to construction when the package is installed but fails
+    // to load: throwing here would break the package root — the HTTP adapter
+    // included — for everyone, the same failure the lazy `require` prevents.
+    const message = isMissingPackageError(err, '@nestjs/websockets')
+      ? 'BunWsAdapter needs the optional peer dependency "@nestjs/websockets" — ' +
+        'install it with `bun add @nestjs/websockets`.'
+      : '"@nestjs/websockets" is installed but failed to load, so BunWsAdapter ' +
+        `can't be used: ${err instanceof Error ? err.message : String(err)}`;
+    return class MissingWebSocketsPackage {
+      constructor() {
+        throw new Error(message, { cause });
+      }
+    } as unknown as typeof WsAdapterBase;
+  }
+}
+
+/**
+ * What a gateway message handler looks like to the adapter — the part of
+ * `@nestjs/websockets`' `MessageMappingProperties` it reads.
+ */
+interface WsMessageHandlerLike {
+  message: any;
+  callback: (...args: any[]) => Observable<any> | Promise<any>;
+}
+
+/**
+ * The shape of `@nestjs/websockets`' `AbstractWsAdapter` — the members this
+ * class inherits or overrides. Declared here, not imported (even as a type),
+ * so the published `.d.ts` doesn't name the optional peer either: an HTTP-only
+ * consumer type-checking with `skipLibCheck: false` got TS2307 from the
+ * package root. At runtime the base *is* the real class (see above).
+ */
+declare abstract class WsAdapterBase<TServer = any, TClient = any, TOptions = any> {
+  protected readonly httpServer: any;
+  forceCloseConnections: boolean;
+  constructor(appOrHttpServer?: INestApplicationContext | object);
+  bindClientConnect(server: TServer, callback: Function): void;
+  bindClientDisconnect(client: TClient, callback: Function): void;
+  close(server: TServer): Promise<void>;
+  dispose(): Promise<void>;
+  abstract create(port: number, options?: TOptions): TServer;
+  abstract bindMessageHandlers(
+    client: TClient,
+    handlers: WsMessageHandlerLike[],
+    transform: (data: any) => Observable<any>,
+  ): any;
+}
+
+const AbstractWsAdapterBase = loadAbstractWsAdapter();
+
+/**
  * @publicApi
  */
-export class BunWsAdapter extends AbstractWsAdapter<BunWsServer, BunWsClient> {
+export class BunWsAdapter extends AbstractWsAdapterBase<BunWsServer, BunWsClient> {
   private readonly logger = new Logger(BunWsAdapter.name);
   private readonly servers = new Map<number, ServerEntry>();
   private readonly websocketOptions: BunWebSocketOptions | undefined;
@@ -300,6 +426,18 @@ export class BunWsAdapter extends AbstractWsAdapter<BunWsServer, BunWsClient> {
     if (!entry) {
       entry = this.startBunServer(port);
       this.servers.set(port, entry);
+      // Nest creates gateways during `init()`, before `listen()`, so an
+      // explicit port that will turn out to *be* the HTTP port can't be
+      // recognised here — `address()` is still null. It used to get a
+      // standalone server of its own, which then either made `listen()` fail
+      // ("port in use") or bound alongside it and never saw an upgrade. Start
+      // standalone for now, and leave a claim the HTTP adapter redeems if its
+      // `listen()` takes the same port.
+      if (httpAdapter?.wsPortClaims && boundAddress == null) {
+        httpAdapter.wsPortClaims.set(port, () =>
+          this.handOverToHttpPort(port, httpAdapter),
+        );
+      }
     }
 
     const existing = entry.paths.get(path);
@@ -311,6 +449,70 @@ export class BunWsAdapter extends AbstractWsAdapter<BunWsServer, BunWsClient> {
     server.bunServer = entry.bunServer;
     entry.paths.set(path, server);
     return server;
+  }
+
+  /**
+   * The HTTP server is about to listen on a port a gateway claimed: stop the
+   * standalone server (Bun releases the port synchronously) and serve its
+   * paths from the HTTP server's own upgrade handler instead — shared-port
+   * mode, as though the gateway had been created after `listen()`.
+   */
+  private handOverToHttpPort(
+    port: number,
+    httpAdapter: BunHttpAdapterLike,
+  ): (() => void) | undefined {
+    const entry = this.servers.get(port);
+    if (!entry) return undefined;
+    this.servers.delete(port);
+    entry.bunServer?.stop(true);
+    const moved: [string, BunWsServer][] = [];
+    const unmerge: (() => void)[] = [];
+    for (const [path, server] of entry.paths) {
+      // `BunHttpAdapter.listen()` points every `wsPaths` server at the native
+      // server once it is bound.
+      server.bunServer = null;
+      const shared = httpAdapter.wsPaths.get(path);
+      if (shared) {
+        // A shared-port gateway already serves this path. Created after
+        // `listen()`, the two gateways would have shared one server and both
+        // received every connection; this one used to be dropped instead.
+        unmerge.push(mergeWsServer(shared, server));
+        continue;
+      }
+      httpAdapter.wsPaths.set(path, server);
+      moved.push([path, server]);
+    }
+    if (this.websocketOptions && !this.warnedSharedOptions) {
+      this.warnedSharedOptions = true;
+      this.logger.warn(
+        `BunWsAdapter "websocket" options don't apply to the gateway on port ${port}: ` +
+          'it shares the HTTP port, which takes them from new BunHttpAdapter({ websocket }).',
+      );
+    }
+    // The HTTP server failed to bind after all: put the gateway back on a
+    // standalone server of its own rather than leave it served by nothing.
+    return () => {
+      for (const undo of unmerge) undo();
+      for (const [path, server] of moved) {
+        if (httpAdapter.wsPaths.get(path) === server) httpAdapter.wsPaths.delete(path);
+      }
+      let restored: ServerEntry;
+      try {
+        restored = this.startBunServer(port);
+      } catch (err) {
+        this.logger.error(
+          `Gateway on port ${port} could not get its own server back after the ` +
+            'HTTP server failed to listen on that port.',
+          err instanceof Error ? err.stack : String(err),
+        );
+        return;
+      }
+      for (const [path, server] of entry.paths) {
+        server.bunServer = restored.bunServer;
+        restored.paths.set(path, server);
+      }
+      this.servers.set(port, restored);
+    };
   }
 
   private startBunServer(port: number): ServerEntry {
@@ -360,10 +562,10 @@ export class BunWsAdapter extends AbstractWsAdapter<BunWsServer, BunWsClient> {
 
   public bindMessageHandlers(
     client: BunWsClient,
-    handlers: MessageMappingProperties[],
+    handlers: WsMessageHandlerLike[],
     transform: (data: unknown) => Observable<unknown>,
   ) {
-    const handlersMap = new Map<string, MessageMappingProperties>();
+    const handlersMap = new Map<string, WsMessageHandlerLike>();
     handlers.forEach(h => handlersMap.set(h.message, h));
 
     const close$ = fromEvent(client, CLOSE_EVENT).pipe(share(), first());
@@ -384,7 +586,7 @@ export class BunWsAdapter extends AbstractWsAdapter<BunWsServer, BunWsClient> {
 
   private bindMessageHandler(
     buffer: WsMessageData,
-    handlersMap: Map<string, MessageMappingProperties>,
+    handlersMap: Map<string, WsMessageHandlerLike>,
     transform: (data: unknown) => Observable<unknown>,
   ): Observable<unknown> {
     try {
@@ -409,7 +611,9 @@ export class BunWsAdapter extends AbstractWsAdapter<BunWsServer, BunWsClient> {
   }
 
   public async dispose(): Promise<void> {
+    const claims = this.resolveBunHttpAdapter()?.wsPortClaims;
     for (const entry of this.servers.values()) {
+      claims?.delete(entry.port);
       try {
         for (const server of entry.paths.values()) server.close();
         entry.bunServer?.stop();
