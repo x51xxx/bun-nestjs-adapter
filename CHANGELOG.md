@@ -1,5 +1,77 @@
 # @trishchuk/bun-nestjs-adapter
 
+## 0.4.0
+
+### Minor Changes
+
+- Fix middleware path patterns, WebSocket upgrades next to HTTP routes, the CORS options delegate, and classic static dotfiles.
+
+  - **Middleware:** `forRoutes()` patterns with a param or wildcard (`'{*splat}'`,
+    `'admin/*splat'`, `'admin/:id'`) never ran — they were compared as literal
+    text. They now match exactly like `@nestjs/platform-express`: method-less
+    paths as a prefix of the pattern, `{ path, method }` and controllers as an
+    exact route. Middleware on a controller or a `{ path, method }` no longer
+    runs on deeper paths below it (`/users/` used to cover `/users/7/anything`).
+    `forRoutes('*')` under a global prefix runs for the prefix itself (`GET /api`,
+    which Nest marks `/api$`), path-to-regexp groups (`/files{/*path}`, which
+    Nest 12.5 generates for a route like `files/:id?`) match, a middleware runs
+    once per request however many of its paths match, and it sees the params
+    its pattern captured in `req.params`.
+  - **WebSocket:** a gateway whose path an HTTP route also matches (`@Get()` next
+    to a gateway on `/`, or a `/:slug` route) can now be connected to on the
+    native fast path; it used to fail every upgrade. A gateway given the HTTP port
+    explicitly now shares it instead of colliding with it — alongside a
+    shared-port gateway on the same path, if there is one.
+  - **CORS:** `enableCors((req, callback) => …)` — Nest's `CorsOptionsDelegate` —
+    is resolved per request. It used to fall back to `Access-Control-Allow-Origin: *`
+    for every origin; an `origin: false` answer turns CORS off for the request,
+    so an `OPTIONS` reaches routing. `Vary: Origin` is now sent for refused
+    origins too, and on every answer of an origin function or delegate.
+  - **CORS credentials (breaking for some apps):** `credentials: true` with the
+    default or a literal `'*'` origin now sends `Access-Control-Allow-Origin: *`,
+    as the `cors` package does, instead of reflecting the request's Origin — the
+    reflection let every site read credentialed responses. To allow credentials,
+    list the origins, or pass `origin: true` to reflect them knowingly.
+  - **Body size limit:** `new BunHttpAdapter({ bodyLimit: '1mb' })` answers 413
+    for a larger body, chunked uploads included. Off by default.
+  - **`req.rawBody` only in raw-body mode (behaviour change):** a text,
+    urlencoded, binary or chunked body used to get `req.rawBody` even without
+    `{ rawBody: true }` — a second copy of the payload. As documented and as with
+    express, it is now set only when raw-body mode is on.
+  - **Static (classic mounts):** dotfiles are hidden by default, as with
+    `serve-static` — **set `dotfiles: 'allow'` to serve `/.well-known/`**
+    (`'deny'` answers 403). A trailing-slash `prefix` works, `ENOTDIR` /
+    `ENAMETOOLONG` are a miss rather than a 500, and unknown extensions take
+    Bun's MIME lookup (`.mjs`, `.webp`, `.woff2`).
+  - **Packaging:** the package loads without the optional `@nestjs/websockets`
+    peer; only constructing `BunWsAdapter` needs it. `bun build --compile` of an
+    app takes the peer into the executable when it is installed.
+  - **Nest 12.5:** implements `getRouteMatchingOptions()`, which Nest ≥ 12.5 reads
+    to match `MiddlewareConsumer.exclude()` and `enableCsrfProtection({ exclude })`
+    the way the router does. Without it, `exclude: ['hooks/github/*']` also
+    exempted `/hooks/github/` from CSRF checks.
+  - **`getInstance()` takes express-style verbs** (`all`, `get`, `post`, …),
+    registered through the adapter. `@nestjs/apollo` ≥ 14.2 registers its
+    endpoint with `getInstance().all(path, …)`; an Apollo app on the Bun adapter
+    failed at boot with "app.all is not a function". Every handler of a call is
+    registered (as one route, sharing `req.params`), an array of paths mounts on
+    each of them, `next('route')` moves on to the next route, and express's own
+    body parsers in such a chain no longer hang.
+  - **Undecodable params:** a route or `forRoutes()` middleware whose captured
+    param doesn't percent-decode (`/files/%ff`) now answers 400, as express does,
+    instead of passing the raw text on. A literal `%` in a route path is not one.
+  - **Also fixed:** an `async` CORS delegate that rejects, and CORS options that
+    throw when applied (`optionsSuccessStatus: 1000`), reach the error handler
+    instead of leaving the request pending; `origin: true` varies by Origin even
+    for a request without one; JSON with a UTF-8 BOM parses on the buffered path
+    (`bodyLimit`, `rawBody`, chunked); `bodyLimit: null` means no limit; a failed
+    `listen()` gives a gateway that was handed the HTTP port its own server
+    back; an installed `@nestjs/websockets` that fails to load is reported as
+    such, not as missing; and the published `.d.ts` no longer names the
+    optional peer (TS2307 with `skipLibCheck: false`).
+  - Developed and tested against **Bun 1.4.4** and **Nest 12.5.1**; CI pins Bun
+    1.4.4 and also tests on 1.4.0.
+
 ## 0.3.0
 
 ### Minor Changes
